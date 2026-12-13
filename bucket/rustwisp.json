@@ -1,12 +1,12 @@
 {
-    "version": "1.0.0",
+    "version": "1.0.1",
     "description": "Pure native Rust desktop client for WhatsApp (zero WebView, ultra-low RAM, zero telemetry)",
     "homepage": "https://github.com/Daxxiee0x1/RustWisp",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/Daxxiee0x1/RustWisp/releases/download/v1.0.0/rustwisp-windows-x64.exe#/rustwisp.exe",
-            "hash": "3dd21bbb1cdcd3b67fa01bb96030b05fa287de660153999e477ab5127305592d"
+            "url": "https://github.com/Daxxiee0x1/RustWisp/releases/download/v1.0.1/rustwisp-windows-x64.exe#/rustwisp.exe",
+            "hash": "97a460516ec32b64bcb051c4166535bf0d27945675b72209578b56b83d809537"
         }
     },
     "bin": "rustwisp.exe",
