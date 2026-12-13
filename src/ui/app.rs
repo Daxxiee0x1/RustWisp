@@ -70,7 +70,7 @@ fn last_window_size() -> (f32, f32) {
     )
 }
 
-const MAX_CACHED_AVATARS: usize = 48;
+const MAX_CACHED_AVATARS: usize = 512;
 const MAX_CACHED_MEDIA_THUMBS: usize = 16;
 const MESSAGE_PAGE_SIZE: usize = 60;
 const TYPING_EXPIRY_SECS: i64 = 7;
@@ -549,6 +549,9 @@ pub struct WaDesktopApp {
     biz_prod_desc_draft: String,
     biz_prod_url_draft: String,
     whisper_cli_draft: String,
+    saved_contacts: HashMap<String, String>,
+    expanded_messages: HashSet<MessageId>,
+    viewed_status_ids: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1097,6 +1100,9 @@ pub enum UiMsg {
     DeleteCatalogProduct(String),
     WhisperCliDraftChanged(String),
     SaveWhisperCliPath,
+    ToggleExpandMessage(MessageId),
+    OpenSenderContactInfo(String),
+    ToggleActiveVideoPlay,
 }
 
 impl WaDesktopApp {
@@ -1117,6 +1123,7 @@ impl WaDesktopApp {
         let local_stickers = Vec::new();
         let settings = store.load_settings();
         let voice_transcripts = store.list_all_transcripts();
+        let saved_contacts = store.load_saved_contacts();
         let whisper_cli_draft = settings.whisper_cli_path.clone();
         formatting::set_time_format_24h(settings.time_format_24h);
         let _ = handle.cmd_tx.try_send(WaCommand::UpdateAudioDevices {
@@ -1448,6 +1455,9 @@ impl WaDesktopApp {
             biz_prod_desc_draft: String::new(),
             biz_prod_url_draft: String::new(),
             whisper_cli_draft,
+            saved_contacts,
+            expanded_messages: HashSet::new(),
+            viewed_status_ids: HashSet::new(),
         };
         let boot_task = Task::batch([
             Task::done(UiMsg::CompleteDeferredBoot),
@@ -1605,7 +1615,7 @@ impl WaDesktopApp {
             return;
         }
         let resolved = self.resolve_media_path(path);
-        self.anim_cache.ensure_loaded(&resolved);
+        self.anim_cache.ensure_loaded_with_key(path, &resolved);
         let need_sharp = !self.media_handles.contains_key(path);
         let need_blur = self.privacy_blur.enabled && !self.blurred_media.contains_key(path);
         if !need_sharp && !need_blur {
@@ -1666,6 +1676,43 @@ impl WaDesktopApp {
             .collect();
         for gp in gif_mp4s {
             self.anim_cache.ensure_loaded(&gp);
+        }
+        // Auto-download missing stickers in the visible chat so they render as previews instead of placeholders.
+        if self.status == LinkStatus::Connected {
+            let missing_stickers: Vec<(Jid, MessageId, Option<String>, Option<String>, String, bool)> = self
+                .messages
+                .iter()
+                .rev()
+                .take(30)
+                .filter_map(|m| {
+                    let att = m.media.as_ref()?;
+                    if att.kind == MediaKind::Sticker && att.local_path.is_none() {
+                        Some((
+                            m.chat_jid.clone(),
+                            m.id.clone(),
+                            att.mime_type.clone(),
+                            att.file_name.clone(),
+                            m.sender.clone(),
+                            matches!(m.direction, MessageDirection::Outgoing),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .take(12)
+                .collect();
+            for (cj, mid, mime_type, file_name, sender, from_me) in missing_stickers {
+                let _ = self.cmd_tx.try_send(WaCommand::DownloadMedia {
+                    chat_jid: cj,
+                    message_id: mid,
+                    kind: MediaKind::Sticker,
+                    mime_type,
+                    file_name,
+                    sender_jid: Some(sender),
+                    from_me,
+                    view_once_meta: None,
+                });
+            }
         }
     }
 
@@ -1997,6 +2044,14 @@ impl WaDesktopApp {
                 }
             }
         }
+        // Reverse PN -> LID avatar lookup (covers avatars cached under LID when sender uses PN or vice versa).
+        for (lid_k, (mapped_pn, _)) in &self.contact_directory {
+            if mapped_pn == user {
+                if let Some(h) = self.avatars.get(lid_k.as_str()) {
+                    return Some(h);
+                }
+            }
+        }
         None
     }
 
@@ -2021,6 +2076,30 @@ impl WaDesktopApp {
         }
         // Resolve any @lid call log entries so Calls tab never displays raw LID integers.
         let mut call_avatar_batch = Vec::new();
+        for st in self.status_updates.iter().take(40) {
+            let user = formatting::strip_jid_user(&st.sender_jid).to_string();
+            if user.is_empty() {
+                continue;
+            }
+            if st.sender_jid.ends_with("@lid") {
+                let has_phone = self
+                    .contact_directory
+                    .get(&user)
+                    .is_some_and(|(pn, _)| !pn.is_empty());
+                if !has_phone && self.lid_requested.insert(user.clone()) {
+                    let _ = self.cmd_tx.try_send(WaCommand::ResolveLid {
+                        jid: st.sender_jid.clone(),
+                    });
+                }
+            }
+            if !self.avatar_requested.contains(&st.sender_jid)
+                && self.lookup_avatar(&st.sender_jid).is_none()
+                && self.avatars.len() < MAX_CACHED_AVATARS
+            {
+                self.avatar_requested.insert(st.sender_jid.clone());
+                call_avatar_batch.push(st.sender_jid.clone());
+            }
+        }
         for call in self.call_logs.iter().take(40) {
             let user = formatting::strip_jid_user(&call.peer_jid).to_string();
             if call.peer_jid.ends_with("@lid")
@@ -2083,6 +2162,10 @@ impl WaDesktopApp {
             .split(':')
             .next()
             .unwrap_or(jid);
+        // Priority 1: Address-book saved contact name (always beats push name and redacted phone masks).
+        if let Some(saved) = self.lookup_saved_contact_name(user) {
+            return saved;
+        }
         // If we already have a real non-numeric name (not just the raw JID/LID digits), prefer it.
         let cleaned_raw = raw_name
             .split('@')
@@ -2092,19 +2175,36 @@ impl WaDesktopApp {
             .next()
             .unwrap_or(raw_name)
             .trim();
+        let raw_is_masked_or_phone = cleaned_raw.contains('·')
+            || cleaned_raw.contains('•')
+            || cleaned_raw.starts_with('+')
+            || cleaned_raw
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == ' ' || c == '-' || c == '+' || c == '(' || c == ')');
         let raw_is_just_id = cleaned_raw.is_empty()
             || cleaned_raw == user
-            || cleaned_raw.chars().all(|c| c.is_ascii_digit());
+            || raw_is_masked_or_phone;
         if !raw_is_just_id {
             return cleaned_raw.to_string();
         }
         if let Some((pn, dir_name)) = self.contact_directory.get(user) {
-            if !dir_name.is_empty() && !dir_name.chars().all(|c| c.is_ascii_digit()) {
+            if !dir_name.is_empty()
+                && !dir_name.contains('·')
+                && !dir_name.contains('•')
+                && !dir_name.chars().all(|c| c.is_ascii_digit())
+            {
                 return dir_name.clone();
             }
             if !pn.is_empty() {
+                if let Some(saved) = self.saved_contacts.get(pn.as_str()) {
+                    return saved.clone();
+                }
                 if let Some((_, pn_name)) = self.contact_directory.get(pn) {
-                    if !pn_name.is_empty() && !pn_name.chars().all(|c| c.is_ascii_digit()) {
+                    if !pn_name.is_empty()
+                        && !pn_name.contains('·')
+                        && !pn_name.contains('•')
+                        && !pn_name.chars().all(|c| c.is_ascii_digit())
+                    {
                         return pn_name.clone();
                     }
                 }
@@ -2113,6 +2213,9 @@ impl WaDesktopApp {
                     if cu == pn.as_str()
                         && !c.name.is_empty()
                         && !c.name.contains('@')
+                        && !c.name.contains('·')
+                        && !c.name.contains('•')
+                        && !c.name.starts_with('+')
                         && !c.name.chars().all(|ch| ch.is_ascii_digit())
                     {
                         return c.name.clone();
@@ -2121,7 +2224,109 @@ impl WaDesktopApp {
                 return format_e164_digits(pn);
             }
         }
+        // Reverse PN -> LID pushname lookup when pushname arrived on LID but message sender is PN.
+        for (_, (mapped_pn, lid_name)) in &self.contact_directory {
+            if mapped_pn == user
+                && !lid_name.is_empty()
+                && !lid_name.contains('·')
+                && !lid_name.contains('•')
+                && !lid_name.chars().all(|c| c.is_ascii_digit())
+            {
+                return lid_name.clone();
+            }
+        }
         clean_display_name(raw_name, jid)
+    }
+
+    fn lookup_saved_contact_name(&self, user: &str) -> Option<String> {
+        if user.is_empty() {
+            return None;
+        }
+        if let Some(saved) = self.saved_contacts.get(user) {
+            if !saved.trim().is_empty() {
+                return Some(saved.clone());
+            }
+        }
+        if let Some((pn, _)) = self.contact_directory.get(user) {
+            if !pn.is_empty() {
+                if let Some(saved) = self.saved_contacts.get(pn.as_str()) {
+                    if !saved.trim().is_empty() {
+                        return Some(saved.clone());
+                    }
+                }
+            }
+        }
+        for (lid_k, (mapped_pn, _)) in &self.contact_directory {
+            if mapped_pn == user {
+                if let Some(saved) = self.saved_contacts.get(lid_k.as_str()) {
+                    if !saved.trim().is_empty() {
+                        return Some(saved.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn is_own_jid(&self, raw: &str) -> bool {
+        let u = formatting::strip_jid_user(raw);
+        if u.is_empty() {
+            return false;
+        }
+        if u == "You" {
+            return true;
+        }
+        if let Some(ref own) = self.own_jid {
+            let own_u = formatting::strip_jid_user(own);
+            if !own_u.is_empty() && u == own_u {
+                return true;
+            }
+            if let Some((pn, _)) = self.contact_directory.get(u) {
+                if !pn.is_empty() && pn == own_u {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn open_video_for_selected_status(&mut self) {
+        let target = self.selected_status_id.as_deref().and_then(|id| {
+            let st = self.status_updates.iter().find(|s| s.id == id)?;
+            let att = st.media.as_ref()?;
+            if att.kind == MediaKind::Video {
+                att.local_path
+                    .as_ref()
+                    .map(|p| (format!("status_{id}"), self.resolve_media_path(p)))
+            } else {
+                None
+            }
+        });
+        if let Some((vid_id, path)) = target {
+            let already = self
+                .active_video_player
+                .as_ref()
+                .is_some_and(|vp| vp.id == vid_id);
+            if !already {
+                self.active_video_player = None;
+                if let Ok(vp) = InlineVideoPlayer::open_with_audio(
+                    vid_id,
+                    path,
+                    false,
+                    1280,
+                    &self.settings.audio_output_device,
+                    false,
+                ) {
+                    self.active_video_player = Some(vp);
+                }
+            }
+        } else if self
+            .active_video_player
+            .as_ref()
+            .is_some_and(|vp| vp.id.starts_with("status_"))
+        {
+            self.active_video_player = None;
+        }
     }
 
     /// Resolves a JID (including `@lid`) to a formatted phone number when known.
@@ -2144,6 +2349,19 @@ impl WaDesktopApp {
     /// Formats a WhatsApp Web-style group sender header: `("~ PushName", Some("+62 ..."))` when
     /// both username/push name and phone number are known (matching `~ Name +62 882-7451-1187`).
     fn resolve_group_sender_header(&self, sender_jid: &str) -> (String, Option<String>) {
+        if sender_jid == "You" {
+            return ("You".to_string(), None);
+        }
+        let user = formatting::strip_jid_user(sender_jid);
+        if let Some(ref own) = self.own_jid {
+            if !own.is_empty() && user == formatting::strip_jid_user(own) {
+                return ("You".to_string(), None);
+            }
+        }
+        // Saved address-book contacts show ONLY their saved name (no `~` and no phone number).
+        if let Some(saved) = self.lookup_saved_contact_name(user) {
+            return (saved, None);
+        }
         let display = self.resolve_display_name(sender_jid, sender_jid);
         let phone = self.resolve_phone_subtitle(sender_jid);
         let display_is_phone_like = display.starts_with('+')
@@ -2703,6 +2921,25 @@ impl WaDesktopApp {
                     os_integration::trim_working_set();
                 }
                 match tab {
+                    SidebarTab::Chats => {
+                        if self.selected_jid.is_some() {
+                            self.warm_media_handles_for_messages();
+                            self.close_popovers();
+                            let target = if self.timeline_scroll_rel_y >= 0.92 {
+                                scrollable::RelativeOffset::END
+                            } else {
+                                scrollable::RelativeOffset {
+                                    x: 0.0,
+                                    y: self.timeline_scroll_rel_y.clamp(0.0, 1.0),
+                                }
+                            };
+                            return scrollable::snap_to(self.timeline_scroll_id.clone(), target);
+                        }
+                    }
+                    SidebarTab::Status => {
+                        self.request_missing_lids();
+                        self.open_video_for_selected_status();
+                    }
                     SidebarTab::Starred => {
                         self.starred_messages =
                             self.store.list_starred_messages().unwrap_or_default();
@@ -3212,7 +3449,10 @@ impl WaDesktopApp {
                     let next = (cur_idx as i32 + delta)
                         .clamp(0, (self.status_updates.len() - 1) as i32)
                         as usize;
-                    self.selected_status_id = Some(self.status_updates[next].id.clone());
+                    let next_id = self.status_updates[next].id.clone();
+                    self.viewed_status_ids.insert(next_id.clone());
+                    self.selected_status_id = Some(next_id);
+                    self.open_video_for_selected_status();
                 }
             }
             UiMsg::SendStatusReply => {
@@ -3263,8 +3503,12 @@ impl WaDesktopApp {
             }
             UiMsg::SelectStatusColor(c) => self.status_bg_argb = c,
             UiMsg::SelectStatusItem(id) => {
+                if let Some(ref sid) = id {
+                    self.viewed_status_ids.insert(sid.clone());
+                }
                 self.selected_status_id = id;
                 self.mobile_show_detail = true;
+                self.open_video_for_selected_status();
             }
             UiMsg::PickStatusPhoto => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -6640,6 +6884,27 @@ impl WaDesktopApp {
                 let _ = self.cmd_tx.try_send(WaCommand::FetchSecurityCode { jid });
             }
             UiMsg::SaveContactToWa(jid, full_name) => {
+                let user = formatting::strip_jid_user(&jid).to_string();
+                let pn = self
+                    .contact_directory
+                    .get(&user)
+                    .map(|(p, _)| p.clone())
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| {
+                        if jid.ends_with("@s.whatsapp.net") {
+                            user.clone()
+                        } else {
+                            String::new()
+                        }
+                    });
+                let _ = self.store.upsert_saved_contact(&user, &pn, &full_name);
+                if !user.is_empty() && !full_name.trim().is_empty() {
+                    self.saved_contacts.insert(user, full_name.trim().to_string());
+                }
+                if !pn.is_empty() && !full_name.trim().is_empty() {
+                    self.saved_contacts.insert(pn, full_name.trim().to_string());
+                }
+                self.chats = self.store.list_chats().unwrap_or_default();
                 let _ = self.cmd_tx.try_send(WaCommand::SaveContact { jid, full_name });
             }
             UiMsg::ClearCurrentChatKeepStarred => {
@@ -7795,6 +8060,57 @@ impl WaDesktopApp {
                     .save_setting("whisper_cli_path", &self.settings.whisper_cli_path);
                 self.notice_banner = Some("Offline STT binary path saved.".to_string());
             }
+            UiMsg::ToggleExpandMessage(mid) => {
+                if !self.expanded_messages.remove(&mid) {
+                    self.expanded_messages.insert(mid);
+                }
+            }
+            UiMsg::ToggleActiveVideoPlay => {
+                if let Some(vp) = self.active_video_player.as_mut() {
+                    vp.toggle_play();
+                }
+            }
+            UiMsg::OpenSenderContactInfo(raw_sender) => {
+                let user = formatting::strip_jid_user(&raw_sender).to_string();
+                if !user.is_empty() && user != "You" {
+                    let target_jid_str = if let Some((pn, _)) = self.contact_directory.get(&user) {
+                        if !pn.is_empty() {
+                            format!("{pn}@s.whatsapp.net")
+                        } else if raw_sender.contains('@') {
+                            raw_sender.clone()
+                        } else {
+                            format!("{user}@s.whatsapp.net")
+                        }
+                    } else if raw_sender.contains('@') {
+                        raw_sender.clone()
+                    } else {
+                        format!("{user}@s.whatsapp.net")
+                    };
+                    let target_jid = Jid::new(target_jid_str.clone());
+                    let display = self.resolve_display_name(&raw_sender, &target_jid_str);
+                    let _ = self.store.upsert_history_chat(
+                        &target_jid,
+                        &display,
+                        0,
+                        "",
+                        0,
+                        false,
+                        false,
+                        0,
+                    );
+                    self.chats = self.store.list_chats().unwrap_or_default();
+                    self.active_tab = SidebarTab::Chats;
+                    let task = self.update(UiMsg::SelectChat(target_jid));
+                    self.right_drawer = RightDrawerMode::ContactInfo;
+                    let _ = self
+                        .cmd_tx
+                        .try_send(WaCommand::FetchAvatar { jid: target_jid_str.clone() });
+                    let _ = self
+                        .cmd_tx
+                        .try_send(WaCommand::FetchUserInfo { jids: vec![target_jid_str] });
+                    return task;
+                }
+            }
             UiMsg::RequestMediaReupload(mid) => {
                 if let Some(m) = self.messages.iter().find(|m| m.id == mid) {
                     let _ = self.cmd_tx.try_send(WaCommand::RequestMediaReupload {
@@ -8446,7 +8762,14 @@ impl WaDesktopApp {
                 for mid in &message_ids {
                     let _ = self.store.update_message_status(mid, status);
                     if chat_jid.as_str() == "status@broadcast" && !participant_jid.is_empty() {
-                        let _ = self.store.record_status_viewer(mid.as_str(), &participant_jid, ts);
+                        let is_own_st = self
+                            .status_updates
+                            .iter()
+                            .find(|s| s.id == mid.as_str())
+                            .is_some_and(|s| self.is_own_jid(&s.sender_jid));
+                        if is_own_st && !self.is_own_jid(&participant_jid) {
+                            let _ = self.store.record_status_viewer(mid.as_str(), &participant_jid, ts);
+                        }
                     }
                     if !participant_jid.is_empty() {
                         let _ = self.store.upsert_message_receipt(
@@ -9310,6 +9633,47 @@ impl WaDesktopApp {
                     self.messages.retain(|m| m.id != local_id);
                 }
                 self.chats = self.store.list_chats().unwrap_or_default();
+                if self
+                    .selected_jid
+                    .as_ref()
+                    .is_some_and(|j| j.as_str().ends_with("@g.us"))
+                {
+                    self.request_missing_sender_avatars();
+                }
+            }
+            WaEvent::SavedContactsDiscovered(entries) => {
+                for (key, pn, name) in entries {
+                    let _ = self.store.upsert_saved_contact(&key, &pn, &name);
+                    let clean_key = formatting::strip_jid_user(&key).trim().to_string();
+                    let clean_pn: String = formatting::strip_jid_user(&pn)
+                        .chars()
+                        .filter(|c| c.is_ascii_digit())
+                        .collect();
+                    let clean_name = name.trim().to_string();
+                    if !clean_key.is_empty() && !clean_pn.is_empty() {
+                        let entry = self
+                            .contact_directory
+                            .entry(clean_key.clone())
+                            .or_insert_with(|| (String::new(), String::new()));
+                        entry.0 = clean_pn.clone();
+                    }
+                    if !clean_name.is_empty() && !clean_name.contains('·') && !clean_name.contains('•') {
+                        if !clean_key.is_empty() {
+                            self.saved_contacts.insert(clean_key, clean_name.clone());
+                        }
+                        if !clean_pn.is_empty() {
+                            self.saved_contacts.insert(clean_pn, clean_name);
+                        }
+                    }
+                }
+                self.chats = self.store.list_chats().unwrap_or_default();
+                if self
+                    .selected_jid
+                    .as_ref()
+                    .is_some_and(|j| j.as_str().ends_with("@g.us"))
+                {
+                    self.request_missing_sender_avatars();
+                }
             }
             WaEvent::UserInfoLoaded {
                 jid,
@@ -10241,15 +10605,35 @@ impl WaDesktopApp {
             SidebarTab::Communities => ecosystem_views::view_communities_sidebar(
                 pal,
                 &self.communities,
+                &self.avatars,
+                &self.chats,
                 self.selected_community_jid.as_deref(),
                 self.communities_loading,
                 self.communities_error.as_deref(),
             ),
-            SidebarTab::Status => ecosystem_views::view_status_sidebar(
-                pal,
-                &self.status_updates,
-                self.selected_status_id.as_deref(),
-            ),
+            SidebarTab::Status => {
+                let resolved_status_names: HashMap<String, String> = self
+                    .status_updates
+                    .iter()
+                    .map(|st| {
+                        (
+                            st.sender_jid.clone(),
+                            self.resolve_display_name(&st.sender_name, &st.sender_jid),
+                        )
+                    })
+                    .collect();
+                let own_av = self.avatars.get("me").cloned();
+                ecosystem_views::view_status_sidebar(
+                    pal,
+                    &self.status_updates,
+                    self.selected_status_id.as_deref(),
+                    &self.avatars,
+                    &self.media_handles,
+                    &resolved_status_names,
+                    &self.viewed_status_ids,
+                    own_av,
+                )
+            }
             SidebarTab::Calls => {
                 let resolved_call_names: HashMap<String, String> = self
                     .call_logs
@@ -10439,15 +10823,42 @@ impl WaDesktopApp {
                 )
             }
             SidebarTab::Status => {
-                let viewers = self
+                let selected_st = self
                     .selected_status_id
                     .as_deref()
-                    .map(|id| self.store.list_status_viewers(id))
+                    .and_then(|id| self.status_updates.iter().find(|s| s.id == id));
+                let resolved_sender = selected_st
+                    .map(|s| self.resolve_display_name(&s.sender_name, &s.sender_jid))
                     .unwrap_or_default();
+                let is_own_status = selected_st
+                    .is_some_and(|s| self.is_own_jid(&s.sender_jid));
+                let viewers: Vec<(String, i64)> = if is_own_status {
+                    selected_st
+                        .map(|s| {
+                            self.store
+                                .list_status_viewers(&s.id)
+                                .into_iter()
+                                .filter(|v| !self.is_own_jid(&v.viewer_jid))
+                                .map(|v| (self.resolve_display_name(&v.viewer_jid, &v.viewer_jid), v.ts))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let expected_vid_id = self
+                    .selected_status_id
+                    .as_deref()
+                    .map(|id| format!("status_{id}"));
+                let active_status_vp = self.active_video_player.as_ref().filter(|vp| {
+                    expected_vid_id.as_deref() == Some(vp.id.as_str())
+                });
                 ecosystem_views::view_status_detail(
                     pal,
                     &self.status_updates,
                     self.selected_status_id.as_deref(),
+                    resolved_sender,
+                    is_own_status,
                     &self.status_draft,
                     &self.status_reply_draft,
                     self.status_bg_argb,
@@ -10455,6 +10866,9 @@ impl WaDesktopApp {
                     self.status_font,
                     self.pending_status_media.as_ref(),
                     &self.media_handles,
+                    active_status_vp.and_then(|vp| vp.current_handle()),
+                    active_status_vp.is_some_and(|vp| vp.playing),
+                    active_status_vp.is_some_and(|vp| vp.muted),
                     viewers,
                 )
             }
@@ -11050,7 +11464,7 @@ impl WaDesktopApp {
                 .padding(iced::Padding {
                     top: 0.0,
                     right: 0.0,
-                    bottom: 72.0,
+                    bottom: 62.0,
                     left: composer_anchor_left,
                 })
                 .into(),
@@ -11078,7 +11492,7 @@ impl WaDesktopApp {
                 .padding(iced::Padding {
                     top: 0.0,
                     right: 0.0,
-                    bottom: 72.0,
+                    bottom: 62.0,
                     left: composer_anchor_left,
                 })
                 .into(),
@@ -13085,6 +13499,20 @@ impl WaDesktopApp {
                     .reaction_anims
                     .get(&m.id)
                     .map(|(em, t)| (em.as_str(), *t)),
+                is_expanded: self.expanded_messages.contains(&m.id),
+                quote_sender: m.reply_to.as_ref().map(|q| {
+                    if is_group {
+                        self.resolve_group_sender_header(&q.sender)
+                    } else if q.sender == "You" {
+                        ("You".to_string(), None)
+                    } else {
+                        (self.resolve_display_name(&q.sender, &q.sender), None)
+                    }
+                }),
+                quote_preview: m
+                    .reply_to
+                    .as_ref()
+                    .map(|q| self.resolve_message_body(&q.preview)),
             };
             let sel_editor = self
                 .selecting_msg

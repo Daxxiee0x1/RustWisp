@@ -469,6 +469,8 @@ pub enum WaEvent {
     },
     /// Discovered `(key_user_or_lid, phone_digits, display_name)` tuples from HistorySync, ContactUpdate, messages, and LID cache.
     ContactsDiscovered(Vec<(String, String, String)>),
+    /// Address-book saved contacts `(key_user_or_lid, phone_digits, saved_name)` from App State ContactUpdate / SaveContact.
+    SavedContactsDiscovered(Vec<(String, String, String)>),
     MediaDownloaded {
         id: MessageId,
         chat_jid: Jid,
@@ -2522,7 +2524,7 @@ pub fn spawn_whatsapp_worker(
                                             entries.push((pn.clone(), pn, name));
                                         }
                                         if !entries.is_empty() {
-                                            let _ = tx.send(WaEvent::ContactsDiscovered(entries)).await;
+                                            let _ = tx.send(WaEvent::SavedContactsDiscovered(entries)).await;
                                         }
                                     }
                                     Event::NoteEditUpdate(n) => {
@@ -2641,11 +2643,15 @@ pub fn spawn_whatsapp_worker(
                                 return;
                             };
                             let mut discovered: Vec<(String, String, String)> = Vec::new();
+                            let mut lid_to_pn_map: HashMap<String, String> = HashMap::new();
+                            let mut pn_to_lid_map: HashMap<String, String> = HashMap::new();
                             for m in &hs.phone_number_to_lid_mappings {
                                 if let (Some(lid), Some(pn)) = (&m.lid_jid, &m.pn_jid) {
                                     let lid_u = lid.split('@').next().unwrap_or(lid).to_string();
                                     let pn_u = pn.split('@').next().unwrap_or(pn).to_string();
                                     if !lid_u.is_empty() && !pn_u.is_empty() {
+                                        lid_to_pn_map.insert(lid_u.clone(), pn_u.clone());
+                                        pn_to_lid_map.insert(pn_u.clone(), lid_u.clone());
                                         discovered.push((lid_u, pn_u, String::new()));
                                     }
                                 }
@@ -2656,10 +2662,18 @@ pub fn spawn_whatsapp_worker(
                                         let user = id.split('@').next().unwrap_or(id).to_string();
                                         let pn = if id.ends_with("@s.whatsapp.net") {
                                             user.clone()
+                                        } else if let Some(mapped_pn) = lid_to_pn_map.get(&user) {
+                                            mapped_pn.clone()
                                         } else {
                                             String::new()
                                         };
-                                        discovered.push((user, pn, name.clone()));
+                                        discovered.push((user.clone(), pn.clone(), name.clone()));
+                                        if !pn.is_empty() && pn != user {
+                                            discovered.push((pn.clone(), pn.clone(), name.clone()));
+                                        }
+                                        if let Some(mapped_lid) = pn_to_lid_map.get(&user) {
+                                            discovered.push((mapped_lid.clone(), user, name.clone()));
+                                        }
                                     }
                                 }
                             }
@@ -3015,6 +3029,127 @@ pub fn spawn_whatsapp_worker(
                             if !batch.is_empty() {
                                 let _ = tx.send(WaEvent::HistoryBatch(batch)).await;
                             }
+                            // Hydrate all active 24h contact statuses from HistorySync.status_v3_messages.
+                            if !hs.status_v3_messages.is_empty() {
+                                let cutoff_24h = now_unix_secs().saturating_sub(24 * 3600);
+                                let mut status_pic_jids: Vec<String> = Vec::new();
+                                for sm in hs.status_v3_messages.iter().take(80) {
+                                    let ts = sm.message_timestamp.unwrap_or(0) as i64;
+                                    if ts > 0 && ts < cutoff_24h {
+                                        continue;
+                                    }
+                                    let Some(proto_msg) = sm.message.as_option() else {
+                                        continue;
+                                    };
+                                    let key = sm.key.as_option();
+                                    let msg_id = key
+                                        .and_then(|k| k.id.clone())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| format!("st_{ts}"));
+                                    let Some(extracted) = extract_proto_message(proto_msg, &msg_id, &media_dir) else {
+                                        continue;
+                                    };
+                                    let raw_sender = sm
+                                        .participant
+                                        .as_deref()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| {
+                                            key.and_then(|k| k.participant.as_deref())
+                                                .filter(|s| !s.trim().is_empty())
+                                        })
+                                        .or_else(|| {
+                                            key.and_then(|k| k.remote_jid.as_deref())
+                                                .filter(|s| *s != "status@broadcast" && !s.trim().is_empty())
+                                        })
+                                        .unwrap_or("");
+                                    if raw_sender.is_empty() {
+                                        continue;
+                                    }
+                                    let raw_user = formatting::strip_jid_user(raw_sender).to_string();
+                                    let mut resolved_jid = if let Some(pn) = lid_to_pn_map.get(&raw_user) {
+                                        format!("{pn}@s.whatsapp.net")
+                                    } else {
+                                        raw_sender.to_string()
+                                    };
+                                    if resolved_jid.ends_with("@lid") {
+                                        if let Ok(parsed) = resolved_jid.parse::<whatsapp_rust::prelude::Jid>() {
+                                            if let Ok(Some(entry)) = client.get_lid_pn_entry(&parsed).await {
+                                                let pn_s = entry.phone_number.to_string();
+                                                let pname = sm.push_name.clone().unwrap_or_default();
+                                                let _ = tx
+                                                    .send(WaEvent::ContactsDiscovered(vec![(
+                                                        entry.lid.to_string(),
+                                                        pn_s.clone(),
+                                                        pname,
+                                                    )]))
+                                                    .await;
+                                                resolved_jid = format!("{pn_s}@s.whatsapp.net");
+                                            }
+                                        }
+                                    }
+                                    let s_name = sm
+                                        .push_name
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty() && *s != "-")
+                                        .map(ToString::to_string)
+                                        .unwrap_or_else(|| resolved_jid.clone());
+                                    let bg_argb = proto_msg
+                                        .get_base_message()
+                                        .extended_text_message
+                                        .as_option()
+                                        .and_then(|e| e.background_argb);
+                                    if !status_pic_jids.iter().any(|x| x == &resolved_jid) {
+                                        status_pic_jids.push(resolved_jid.clone());
+                                    }
+                                    let _ = tx
+                                        .send(WaEvent::StatusUpdateReceived(StatusUpdateItem {
+                                            id: msg_id,
+                                            sender_jid: resolved_jid,
+                                            sender_name: s_name,
+                                            body: extracted.body,
+                                            ts,
+                                            media: extracted.media,
+                                            background_argb: bg_argb,
+                                        }))
+                                        .await;
+                                }
+                                if !status_pic_jids.is_empty() {
+                                    let client_st = Arc::clone(&client);
+                                    let tx_st = tx.clone();
+                                    tokio::spawn(async move {
+                                        for sjid in status_pic_jids.into_iter().take(32) {
+                                            if let Ok(parsed) = sjid.parse::<whatsapp_rust::prelude::Jid>() {
+                                                if let Ok(lookup) = client_st
+                                                    .pictures()
+                                                    .lookup(ProfilePictureRequest::new(
+                                                        ProfilePictureTarget::Contact(&parsed),
+                                                        ProfilePictureType::Preview,
+                                                    ))
+                                                    .await
+                                                {
+                                                    if let Some(pic) = lookup.into_found() {
+                                                        if let Ok(resp) = client_st
+                                                            .http_client()
+                                                            .execute(HttpRequest::get(pic.url))
+                                                            .await
+                                                        {
+                                                            if resp.status_code == 200 && !resp.body.is_empty() {
+                                                                let _ = tx_st
+                                                                    .send(WaEvent::AvatarLoaded {
+                                                                        jid: sjid,
+                                                                        bytes: resp.body,
+                                                                    })
+                                                                    .await;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            }
                         }
                     })
                     .on_message(move |ctx| {
@@ -3246,17 +3381,70 @@ pub fn spawn_whatsapp_worker(
                                     .extended_text_message
                                     .as_option()
                                     .and_then(|e| e.background_argb);
+                                let mut resolved_status_jid = sender_str.clone();
+                                if ctx.info.source.sender.is_lid() {
+                                    if let Ok(Some(entry)) = ctx.client.get_lid_pn_entry(&ctx.info.source.sender).await {
+                                        let pn_s = entry.phone_number.to_string();
+                                        let lid_s = entry.lid.to_string();
+                                        let pname = ctx.info.push_name.to_string();
+                                        let _ = tx
+                                            .send(WaEvent::ContactsDiscovered(vec![(
+                                                lid_s,
+                                                pn_s.clone(),
+                                                pname,
+                                            )]))
+                                            .await;
+                                        resolved_status_jid = format!("{pn_s}@s.whatsapp.net");
+                                    }
+                                }
+                                let status_sender_name = {
+                                    let pn = ctx.info.push_name.trim();
+                                    if !pn.is_empty() && pn != "-" {
+                                        pn.to_string()
+                                    } else {
+                                        resolved_status_jid.clone()
+                                    }
+                                };
                                 let _ = tx
                                     .send(WaEvent::StatusUpdateReceived(StatusUpdateItem {
                                         id: msg_id_str.to_string(),
-                                        sender_jid: sender_str.clone(),
-                                        sender_name: sender_str,
+                                        sender_jid: resolved_status_jid.clone(),
+                                        sender_name: status_sender_name,
                                         body: extracted.body,
                                         ts,
                                         media: status_media,
                                         background_argb,
                                     }))
                                     .await;
+                                if let Ok(parsed_av) = resolved_status_jid.parse::<whatsapp_rust::prelude::Jid>() {
+                                    if let Ok(lookup) = ctx
+                                        .client
+                                        .pictures()
+                                        .lookup(ProfilePictureRequest::new(
+                                            ProfilePictureTarget::Contact(&parsed_av),
+                                            ProfilePictureType::Preview,
+                                        ))
+                                        .await
+                                    {
+                                        if let Some(pic) = lookup.into_found() {
+                                            if let Ok(resp) = ctx
+                                                .client
+                                                .http_client()
+                                                .execute(HttpRequest::get(pic.url))
+                                                .await
+                                            {
+                                                if resp.status_code == 200 && !resp.body.is_empty() {
+                                                    let _ = tx
+                                                        .send(WaEvent::AvatarLoaded {
+                                                            jid: resolved_status_jid,
+                                                            bytes: resp.body,
+                                                        })
+                                                        .await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 return;
                             }
 
@@ -4834,10 +5022,20 @@ pub fn spawn_whatsapp_worker(
                                                     }
                                                 }).collect();
                                                 let _ = tx_bg.send(WaEvent::ChannelsLoaded(items)).await;
-                                                for (cjid, url) in pic_jobs.into_iter().take(24) {
-                                                    if let Ok(resp) = client_bg.http_client().execute(HttpRequest::get(url)).await {
+                                                for (cjid, url) in pic_jobs.into_iter().take(40) {
+                                                    let mut loaded = false;
+                                                    if let Ok(resp) = client_bg.http_client().execute(HttpRequest::get(url.clone())).await {
                                                         if resp.status_code == 200 && !resp.body.is_empty() {
-                                                            let _ = tx_bg.send(WaEvent::AvatarLoaded { jid: cjid, bytes: resp.body }).await;
+                                                            let _ = tx_bg.send(WaEvent::AvatarLoaded { jid: cjid.clone(), bytes: resp.body }).await;
+                                                            loaded = true;
+                                                        }
+                                                    }
+                                                    if !loaded && url.starts_with("https://pps.whatsapp.net/") {
+                                                        let alt = url.replacen("https://pps.whatsapp.net/", "https://mmg.whatsapp.net/", 1);
+                                                        if let Ok(resp) = client_bg.http_client().execute(HttpRequest::get(alt)).await {
+                                                            if resp.status_code == 200 && !resp.body.is_empty() {
+                                                                let _ = tx_bg.send(WaEvent::AvatarLoaded { jid: cjid, bytes: resp.body }).await;
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -5143,8 +5341,9 @@ pub fn spawn_whatsapp_worker(
                                         match client_bg.community().list_participating().await {
                                             Ok(list) => {
                                                 let mut items = Vec::new();
+                                                let mut pic_jids: Vec<String> = Vec::new();
                                                 for ov in list {
-                                                    let subs = client_bg
+                                                    let subs: Vec<(String, String)> = client_bg
                                                         .community()
                                                         .get_subgroups(&ov.id)
                                                         .await
@@ -5152,14 +5351,51 @@ pub fn spawn_whatsapp_worker(
                                                         .into_iter()
                                                         .map(|s| (s.id.to_string(), s.subject))
                                                         .collect();
+                                                    let comm_jid = ov.id.to_string();
+                                                    pic_jids.push(comm_jid.clone());
+                                                    for (sg_jid, _) in subs.iter().take(4) {
+                                                        if !pic_jids.iter().any(|x| x == sg_jid) {
+                                                            pic_jids.push(sg_jid.clone());
+                                                        }
+                                                    }
                                                     items.push(CommunityItem {
-                                                        jid: ov.id.to_string(),
+                                                        jid: comm_jid,
                                                         name: ov.subject.unwrap_or_else(|| ov.id.to_string()),
                                                         description: String::new(),
                                                         subgroups: subs,
                                                     });
                                                 }
                                                 let _ = tx_bg.send(WaEvent::CommunitiesLoaded(items)).await;
+                                                // Fetch real community & linked subgroup icons in background.
+                                                for gjid in pic_jids.into_iter().take(48) {
+                                                    if let Ok(parsed) = gjid.parse::<whatsapp_rust::prelude::Jid>() {
+                                                        if let Ok(lookup) = client_bg
+                                                            .pictures()
+                                                            .lookup(ProfilePictureRequest::new(
+                                                                ProfilePictureTarget::Group(&parsed),
+                                                                ProfilePictureType::Preview,
+                                                            ))
+                                                            .await
+                                                        {
+                                                            if let Some(pic) = lookup.into_found() {
+                                                                if let Ok(resp) = client_bg
+                                                                    .http_client()
+                                                                    .execute(HttpRequest::get(pic.url))
+                                                                    .await
+                                                                {
+                                                                    if resp.status_code == 200 && !resp.body.is_empty() {
+                                                                        let _ = tx_bg
+                                                                            .send(WaEvent::AvatarLoaded {
+                                                                                jid: gjid,
+                                                                                bytes: resp.body,
+                                                                            })
+                                                                            .await;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                             Err(e) => {
                                                 let detail = format_error_chain(&e);
@@ -7291,13 +7527,33 @@ pub fn spawn_whatsapp_worker(
                                     let client_bg = Arc::clone(&client);
                                     let tx_bg = event_tx.clone();
                                     tokio::spawn(async move {
-                                        for jid in jids.into_iter().take(24) {
+                                        for jid in jids.into_iter().take(40) {
                                             if let Ok(parsed) = jid.parse::<whatsapp_rust::prelude::Jid>() {
                                                 let is_group = jid.ends_with("@g.us");
+                                                // Resolve @lid -> @s.whatsapp.net before picture lookup so group member & status avatars always load.
+                                                let mut lookup_jid = parsed.clone();
+                                                let mut alt_pn_jid: Option<String> = None;
+                                                if !is_group && parsed.is_lid() {
+                                                    if let Ok(Some(entry)) = client_bg.get_lid_pn_entry(&parsed).await {
+                                                        let pn_s = entry.phone_number.to_string();
+                                                        let pn_full = format!("{pn_s}@s.whatsapp.net");
+                                                        if let Ok(p_pn) = pn_full.parse::<whatsapp_rust::prelude::Jid>() {
+                                                            lookup_jid = p_pn;
+                                                            alt_pn_jid = Some(pn_full);
+                                                        }
+                                                        let _ = tx_bg
+                                                            .send(WaEvent::ContactsDiscovered(vec![(
+                                                                entry.lid.to_string(),
+                                                                pn_s,
+                                                                String::new(),
+                                                            )]))
+                                                            .await;
+                                                    }
+                                                }
                                                 let target = if is_group {
-                                                    ProfilePictureTarget::Group(&parsed)
+                                                    ProfilePictureTarget::Group(&lookup_jid)
                                                 } else {
-                                                    ProfilePictureTarget::Contact(&parsed)
+                                                    ProfilePictureTarget::Contact(&lookup_jid)
                                                 };
                                                 if let Ok(lookup) = client_bg
                                                     .pictures()
@@ -7313,12 +7569,22 @@ pub fn spawn_whatsapp_worker(
                                                             .execute(HttpRequest::get(pic.url))
                                                             .await
                                                         {
-                                                            let _ = tx_bg
-                                                                .send(WaEvent::AvatarLoaded {
-                                                                    jid,
-                                                                    bytes: resp.body,
-                                                                })
-                                                                .await;
+                                                            if resp.status_code == 200 && !resp.body.is_empty() {
+                                                                if let Some(pn_full) = alt_pn_jid {
+                                                                    let _ = tx_bg
+                                                                        .send(WaEvent::AvatarLoaded {
+                                                                            jid: pn_full,
+                                                                            bytes: resp.body.clone(),
+                                                                        })
+                                                                        .await;
+                                                                }
+                                                                let _ = tx_bg
+                                                                    .send(WaEvent::AvatarLoaded {
+                                                                        jid,
+                                                                        bytes: resp.body,
+                                                                    })
+                                                                    .await;
+                                                            }
                                                         }
                                                     }
                                                 }

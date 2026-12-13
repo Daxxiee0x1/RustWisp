@@ -43,7 +43,7 @@ pub struct VideoBubbleState<'a> {
     pub duration_secs: u32,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct BubbleAnimState<'a> {
     /// `0.0 -> 1.0` entrance slide-up progress (1.0 = settled).
     pub entrance: f32,
@@ -53,6 +53,12 @@ pub struct BubbleAnimState<'a> {
     pub tick_read_anim: f32,
     /// Optional `(emoji, 0.0..=1.0)` burst animation when a reaction lands.
     pub reaction_burst: Option<(&'a str, f32)>,
+    /// Whether a long message has been expanded via "Baca selengkapnya".
+    pub is_expanded: bool,
+    /// Resolved quote sender `(display_name, optional_phone)` so raw `@lid` never leaks into reply boxes.
+    pub quote_sender: Option<(String, Option<String>)>,
+    /// Resolved quote preview text (mentions resolved to human names).
+    pub quote_preview: Option<String>,
 }
 
 fn lerp_color(a: Color, b: Color, t: f32) -> Color {
@@ -495,9 +501,15 @@ pub fn render_message_row<'a>(
                 .align_y(Alignment::Center)
                 .spacing(6);
                 if let Some(phone) = sender_phone {
+                    hdr_row = hdr_row.push(horizontal_space());
                     hdr_row = hdr_row.push(text(phone).size(11).color(pal.text_muted));
                 }
-                body_col = body_col.push(hdr_row);
+                body_col = body_col.push(
+                    button(hdr_row)
+                        .padding(0)
+                        .style(|_t, _s| button::Style::default())
+                        .on_press(UiMsg::OpenSenderContactInfo(m.sender.clone())),
+                );
             }
         }
 
@@ -515,16 +527,44 @@ pub fn render_message_row<'a>(
         if let Some(quote) = &m.reply_to {
             if !m.deleted {
                 let target_id = MessageId::new(quote.message_id.clone());
+                let (q_name, q_phone) = bubble_anim
+                    .quote_sender
+                    .clone()
+                    .unwrap_or_else(|| (quote.sender.clone(), None));
                 let q_sender_el: Element<'a, UiMsg> = if privacy_blur.enabled && privacy_blur.blur_contacts && !is_hovered {
-                    canvas_fx::gaussian_blurred_text(&quote.sender, pal.accent, 11.0, blur_sigma, 180.0, 1)
+                    canvas_fx::gaussian_blurred_text(&q_name, pal.accent, 11.0, blur_sigma, 180.0, 1)
                 } else {
-                    text(&quote.sender).size(11).color(pal.accent).into()
+                    let mut qs_row = row![
+                        text(q_name)
+                            .size(11)
+                            .font(iced::Font {
+                                weight: iced::font::Weight::Bold,
+                                ..iced::Font::DEFAULT
+                            })
+                            .shaping(text::Shaping::Advanced)
+                            .color(pal.accent),
+                    ]
+                    .align_y(Alignment::Center)
+                    .spacing(8);
+                    if let Some(qp) = q_phone {
+                        qs_row = qs_row.push(horizontal_space());
+                        qs_row = qs_row.push(text(qp).size(10).color(pal.text_muted));
+                    }
+                    qs_row.into()
                 };
-                let q_prev_str = truncate_preview(&quote.preview, 48);
+                let raw_prev = bubble_anim
+                    .quote_preview
+                    .as_deref()
+                    .unwrap_or(&quote.preview);
+                let q_prev_str = truncate_preview(raw_prev, 64);
                 let q_prev_el: Element<'a, UiMsg> = if blur_text_now {
                     canvas_fx::gaussian_blurred_text(&q_prev_str, pal.text_muted, 12.0, blur_sigma, 220.0, 1)
                 } else {
-                    text(q_prev_str).size(12).color(pal.text_muted).into()
+                    text(q_prev_str)
+                        .size(12)
+                        .shaping(text::Shaping::Advanced)
+                        .color(pal.text_muted)
+                        .into()
                 };
                 let quote_box = button(
                     row![
@@ -549,7 +589,7 @@ pub fn render_message_row<'a>(
                     background: Some(Background::Color(pal.bg_quote)),
                     text_color: pal.text_primary,
                     border: Border {
-                        radius: 7.0.into(),
+                        radius: 8.0.into(),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -1511,7 +1551,29 @@ pub fn render_message_row<'a>(
                         .spacing(4),
                     );
                 } else {
-                    body_col = body_col.push(render_rich_body(pal, resolved_body));
+                    let char_cnt = resolved_body.chars().count();
+                    let line_cnt = resolved_body.lines().count();
+                    let is_long = !bubble_anim.is_expanded && (char_cnt > 560 || line_cnt > 14);
+                    if is_long {
+                        let truncated = truncate_long_message(&resolved_body, 520, 12);
+                        body_col = body_col.push(render_rich_body(pal, truncated));
+                        body_col = body_col.push(
+                            button(
+                                text("Baca selengkapnya")
+                                    .size(12)
+                                    .font(iced::Font {
+                                        weight: iced::font::Weight::Semibold,
+                                        ..iced::Font::DEFAULT
+                                    })
+                                    .color(pal.accent),
+                            )
+                            .padding([2, 0])
+                            .style(|_t, _s| button::Style::default())
+                            .on_press(UiMsg::ToggleExpandMessage(m.id.clone())),
+                        );
+                    } else {
+                        body_col = body_col.push(render_rich_body(pal, resolved_body));
+                    }
                 }
             }
         }
@@ -1700,21 +1762,21 @@ pub fn render_message_row<'a>(
     let radius = if is_cluster_first {
         if is_out {
             Radius {
-                top_left: 7.5,
+                top_left: 12.0,
                 top_right: 0.0,
-                bottom_right: 7.5,
-                bottom_left: 7.5,
+                bottom_right: 12.0,
+                bottom_left: 12.0,
             }
         } else {
             Radius {
                 top_left: 0.0,
-                top_right: 7.5,
-                bottom_right: 7.5,
-                bottom_left: 7.5,
+                top_right: 12.0,
+                bottom_right: 12.0,
+                bottom_left: 12.0,
             }
         }
     } else {
-        Radius::from(7.5)
+        Radius::from(12.0)
     };
 
     let is_doc_bubble = !m.deleted
@@ -1727,7 +1789,7 @@ pub fn render_message_row<'a>(
         } else if is_doc_bubble {
             [4, 4]
         } else {
-            [7, 10]
+            [8, 12]
         })
         .max_width(bubble_max_w.clamp(210.0, 420.0))
         .style(move |_| container::Style {
@@ -1774,7 +1836,11 @@ pub fn render_message_row<'a>(
     // In group chats, place a 28px circular sender avatar beside incoming clusters (WhatsApp Web parity).
     let bubble_with_avatar: Element<'a, UiMsg> = if !is_out && is_group {
         let av_slot: Element<'a, UiMsg> = if let Some(av) = sender_avatar {
-            av
+            button(av)
+                .padding(0)
+                .style(|_t, _s| button::Style::default())
+                .on_press(UiMsg::OpenSenderContactInfo(m.sender.clone()))
+                .into()
         } else {
             container(text("")).width(Length::Fixed(28.0)).into()
         };
@@ -2444,7 +2510,31 @@ fn render_media_attachment<'a>(
                     sticker_img.into()
                 }
             } else {
-                render_file_card(pal, msg_id, att, icons::STICKER, "Sticker", blur_media, blur_sigma)
+                button(
+                    container(
+                        column![
+                            icons::icon(icons::STICKER, 28.0, pal.text_muted),
+                            text("Load sticker").size(11).color(pal.text_muted),
+                        ]
+                        .align_x(Alignment::Center)
+                        .spacing(6),
+                    )
+                    .center_x(Length::Fixed(128.0))
+                    .center_y(Length::Fixed(128.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.04))),
+                        border: Border {
+                            color: pal.border_subtle,
+                            width: 1.0,
+                            radius: 16.0.into(),
+                        },
+                        ..Default::default()
+                    }),
+                )
+                .padding(0)
+                .style(|_t, _s| button::Style::default())
+                .on_press(UiMsg::RequestDownloadMedia(msg_id.clone()))
+                .into()
             }
         }
         MediaKind::Gif => {
@@ -3247,6 +3337,32 @@ fn truncate_preview(input: &str, max_chars: usize) -> String {
             break;
         }
         out.push(ch);
+    }
+    out
+}
+
+fn truncate_long_message(s: &str, max_chars: usize, max_lines: usize) -> String {
+    let mut out = String::new();
+    let mut char_count = 0usize;
+    for (line_idx, line) in s.lines().enumerate() {
+        if line_idx >= max_lines {
+            break;
+        }
+        if line_idx > 0 {
+            out.push('\n');
+            char_count += 1;
+        }
+        for ch in line.chars() {
+            if char_count >= max_chars {
+                out.push_str("...");
+                return out;
+            }
+            out.push(ch);
+            char_count += 1;
+        }
+    }
+    if out.len() < s.len() {
+        out.push_str("...");
     }
     out
 }

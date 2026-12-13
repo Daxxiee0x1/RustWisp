@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-const MAX_ANIM_SLOTS: usize = 6;
+const MAX_ANIM_SLOTS: usize = 16;
 const MAX_FRAMES_PER_ANIM: usize = 64;
 const MAX_FRAME_EDGE: u32 = 256;
 const MAX_MP4_GIF_SLOTS: usize = 4;
@@ -41,18 +41,23 @@ impl Default for AnimatedMediaCache {
 impl AnimatedMediaCache {
     /// Ensures a GIF, animated WebP, or MP4-GIF path has been probed/opened for inline animation.
     pub fn ensure_loaded(&mut self, path: &Path) {
-        let ext = path
+        self.ensure_loaded_with_key(path, path);
+    }
+
+    /// Stores decoded animation frames under `cache_key` while reading bytes from `actual_path`.
+    pub fn ensure_loaded_with_key(&mut self, cache_key: &Path, actual_path: &Path) {
+        let ext = actual_path
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
         if ext == "mp4" {
-            if self.mp4_gifs.contains_key(path) {
+            if self.mp4_gifs.contains_key(cache_key) {
                 return;
             }
             let player = InlineVideoPlayer::open(
-                path.to_string_lossy().into_owned(),
-                path.to_path_buf(),
+                cache_key.to_string_lossy().into_owned(),
+                actual_path.to_path_buf(),
                 true,
                 MAX_MP4_GIF_EDGE,
             )
@@ -62,21 +67,21 @@ impl AnimatedMediaCache {
                     self.mp4_gifs.remove(&evict);
                 }
             }
-            self.mp4_order.push_back(path.to_path_buf());
-            self.mp4_gifs.insert(path.to_path_buf(), player);
+            self.mp4_order.push_back(cache_key.to_path_buf());
+            self.mp4_gifs.insert(cache_key.to_path_buf(), player);
             return;
         }
-        if self.entries.contains_key(path) {
+        if self.entries.contains_key(cache_key) {
             return;
         }
-        let decoded = decode_animated_frames(path);
+        let decoded = decode_animated_frames(actual_path);
         if self.order.len() >= MAX_ANIM_SLOTS {
             if let Some(evict) = self.order.pop_front() {
                 self.entries.remove(&evict);
             }
         }
-        self.order.push_back(path.to_path_buf());
-        self.entries.insert(path.to_path_buf(), decoded);
+        self.order.push_back(cache_key.to_path_buf());
+        self.entries.insert(cache_key.to_path_buf(), decoded);
     }
 
     /// Advances all active streaming MP4-GIF slots by `dt_ms` (called on 60ms MotionPulse).

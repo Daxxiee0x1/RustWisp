@@ -4,7 +4,6 @@ version = "1.0.0"
 edition = "2024"
 description = "RustWisp - Pure native Rust desktop messenger for WhatsApp (iced + wgpu, zero WebView, zero telemetry)"
 repository = "https://github.com/Daxxiee0x1/RustWisp"
-homepage = "https://github.com/Daxxiee0x1/RustWisp"
 
 [features]
 default = []

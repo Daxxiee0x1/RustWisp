@@ -200,7 +200,22 @@ pub fn downscaled_preview_rgba(bytes: &[u8], max_edge: u32) -> Option<(u32, u32,
     if bytes.is_empty() || max_edge == 0 {
         return None;
     }
-    let decoded = ::image::load_from_memory(bytes).ok()?;
+    let decoded = ::image::load_from_memory(bytes).ok().or_else(|| {
+        use ::image::AnimationDecoder;
+        // Animated WebP (VP8X/ANIM stickers) and animated GIFs fail static load_from_memory;
+        // decode the first animation frame as a crisp RGBA fallback handle.
+        if let Ok(dec) = ::image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes)) {
+            if let Some(Ok(frame)) = dec.into_frames().next() {
+                return Some(::image::DynamicImage::ImageRgba8(frame.into_buffer()));
+            }
+        }
+        if let Ok(dec) = ::image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)) {
+            if let Some(Ok(frame)) = dec.into_frames().next() {
+                return Some(::image::DynamicImage::ImageRgba8(frame.into_buffer()));
+            }
+        }
+        None
+    })?;
     let resized = if decoded.width() > max_edge || decoded.height() > max_edge {
         decoded.resize(max_edge, max_edge, ::image::imageops::FilterType::Triangle)
     } else {

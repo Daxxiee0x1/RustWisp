@@ -305,6 +305,7 @@ impl LocalStore {
             "ALTER TABLE quick_replies ADD COLUMN qr_id TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE scheduled_messages ADD COLUMN reveal_key_id TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE channels ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE contact_directory ADD COLUMN saved_name TEXT NOT NULL DEFAULT ''",
         ];
         for sql in migrations {
             let _ = conn.execute(sql, []);
@@ -1218,6 +1219,12 @@ impl LocalStore {
             .filter(|c| c.is_ascii_digit())
             .collect();
         let clean_name = display_name.trim();
+        // Never store WhatsApp redacted phone masks (e.g. "+62 ·········· 81") as a contact name.
+        let clean_name = if clean_name.contains('·') || clean_name.contains('•') {
+            ""
+        } else {
+            clean_name
+        };
         if clean_phone.is_empty() && clean_name.is_empty() {
             return Ok(());
         }
@@ -1239,6 +1246,82 @@ impl LocalStore {
             )?;
         }
         Ok(())
+    }
+
+    /// Stores an address-book saved contact name (from App State ContactUpdate or SaveContact).
+    /// Saved names always outrank peer push names and also refresh matching chat titles.
+    pub fn upsert_saved_contact(&self, key: &str, phone_digits: &str, saved_name: &str) -> Result<()> {
+        let clean_key = key
+            .split('@')
+            .next()
+            .unwrap_or(key)
+            .split(':')
+            .next()
+            .unwrap_or(key)
+            .trim();
+        let clean_phone: String = phone_digits
+            .split('@')
+            .next()
+            .unwrap_or(phone_digits)
+            .split(':')
+            .next()
+            .unwrap_or(phone_digits)
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        let clean_saved = saved_name.trim();
+        if clean_saved.is_empty() || clean_saved.contains('·') || clean_saved.contains('•') {
+            return self.upsert_contact_alias(key, phone_digits, "");
+        }
+        if !clean_key.is_empty() {
+            self.conn.execute(
+                "INSERT INTO contact_directory (key, phone_digits, display_name, saved_name)
+                 VALUES (?1, ?2, ?3, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                     phone_digits = CASE WHEN excluded.phone_digits != '' THEN excluded.phone_digits ELSE contact_directory.phone_digits END,
+                     saved_name = excluded.saved_name",
+                params![clean_key, clean_phone, clean_saved],
+            )?;
+            let _ = self.conn.execute(
+                "UPDATE chats SET name = ?1 WHERE jid = ?2 OR jid = ?3",
+                params![
+                    clean_saved,
+                    format!("{clean_key}@s.whatsapp.net"),
+                    format!("{clean_key}@lid"),
+                ],
+            );
+        }
+        if !clean_phone.is_empty() && clean_phone != clean_key {
+            self.conn.execute(
+                "INSERT INTO contact_directory (key, phone_digits, display_name, saved_name)
+                 VALUES (?1, ?1, ?2, ?2)
+                 ON CONFLICT(key) DO UPDATE SET
+                     saved_name = excluded.saved_name",
+                params![clean_phone, clean_saved],
+            )?;
+            let _ = self.conn.execute(
+                "UPDATE chats SET name = ?1 WHERE jid = ?2",
+                params![clean_saved, format!("{clean_phone}@s.whatsapp.net")],
+            );
+        }
+        Ok(())
+    }
+
+    pub fn load_saved_contacts(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT key, saved_name FROM contact_directory WHERE saved_name != ''")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (k, name) in rows.flatten() {
+                    map.insert(k, name);
+                }
+            }
+        }
+        map
     }
 
     pub fn load_contact_directory(&self) -> HashMap<String, (String, String)> {

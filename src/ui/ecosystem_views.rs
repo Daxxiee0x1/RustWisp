@@ -4,7 +4,7 @@ use crate::store::sqlite::ChatRow;
 use crate::types::{
     AccountKind, BusinessLabel, CallLogEntry, CatalogCollection, CatalogProduct, ChannelItem,
     ChannelPost, CommunityItem, CommunitySubgroupItem, DirectoryChannelItem, Jid, OrderSummary,
-    MediaKind, QuickReply, StatusAudience, StatusFont, StatusUpdateItem, StatusViewerRow,
+    MediaKind, QuickReply, StatusAudience, StatusFont, StatusUpdateItem,
 };
 use crate::ui::app::UiMsg;
 use crate::ui::canvas_fx;
@@ -626,27 +626,64 @@ pub fn view_calls_detail<'a>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn view_status_sidebar<'a>(
     pal: Palette,
     updates: &'a [StatusUpdateItem],
     selected_status_id: Option<&'a str>,
+    avatars: &'a HashMap<String, image::Handle>,
+    media_handles: &'a HashMap<PathBuf, image::Handle>,
+    resolved_names: &HashMap<String, String>,
+    viewed_ids: &'a HashSet<String>,
+    own_avatar: Option<image::Handle>,
 ) -> Element<'a, UiMsg> {
-    let composer_btn = button(
-        row![
-            container(icons::icon(icons::PLUS_CIRCLE, 20.0, pal.on_accent))
-                .center_x(Length::Fixed(40.0))
-                .center_y(Length::Fixed(40.0))
+    let my_av_inner: Element<'a, UiMsg> = if let Some(h) = own_avatar {
+        image(h)
+            .content_fit(ContentFit::Contain)
+            .width(Length::Fixed(42.0))
+            .height(Length::Fixed(42.0))
+            .into()
+    } else {
+        container(icons::icon(icons::STATUS, 18.0, pal.accent))
+            .center_x(Length::Fixed(42.0))
+            .center_y(Length::Fixed(42.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(pal.accent_dim)),
+                border: Border { radius: 21.0.into(), ..Default::default() },
+                ..Default::default()
+            })
+            .into()
+    };
+    let my_av_with_badge = stack![
+        my_av_inner,
+        container(
+            container(text("+").size(12).color(pal.on_accent))
+                .center_x(Length::Fixed(18.0))
+                .center_y(Length::Fixed(18.0))
                 .style(move |_| container::Style {
                     background: Some(Background::Color(pal.accent)),
                     border: Border {
-                        radius: 20.0.into(),
-                        ..Default::default()
+                        color: pal.bg_list,
+                        width: 2.0,
+                        radius: 9.0.into(),
                     },
                     ..Default::default()
                 }),
+        )
+        .width(Length::Fixed(44.0))
+        .height(Length::Fixed(44.0))
+        .align_x(Alignment::End)
+        .align_y(Alignment::End),
+    ]
+    .width(Length::Fixed(44.0))
+    .height(Length::Fixed(44.0));
+
+    let composer_btn = button(
+        row![
+            my_av_with_badge,
             column![
                 text("My status").size(14).color(pal.text_primary),
-                text("Post text, photo, or video").size(12).color(pal.text_muted),
+                text("Click to add status update").size(12).color(pal.text_muted),
             ]
             .spacing(2),
         ]
@@ -658,12 +695,7 @@ pub fn view_status_sidebar<'a>(
     .style(move |_t, s| list_row_btn(pal, selected_status_id.is_none(), s))
     .on_press(UiMsg::SelectStatusItem(None));
 
-    let mut list = column![
-        composer_btn,
-        container(text("RECENT UPDATES").size(11).color(pal.text_muted)).padding([10, 12]),
-    ]
-    .spacing(4)
-    .padding([4, 10]);
+    let mut list = column![composer_btn].spacing(4).padding([4, 10]);
 
     if updates.is_empty() {
         list = list.push(
@@ -672,139 +704,177 @@ pub fn view_status_sidebar<'a>(
                     .size(12)
                     .color(pal.text_muted),
             )
-            .padding([8, 12]),
+            .padding([12, 12]),
         );
     } else {
-        let mut sender_counts: HashMap<&str, usize> = HashMap::new();
+        // Group statuses by contact (1 row per sender with N segmented ring arcs, matching WhatsApp Web).
+        let mut grouped_order: Vec<String> = Vec::new();
+        let mut grouped: HashMap<String, Vec<&'a StatusUpdateItem>> = HashMap::new();
         for st in updates {
-            *sender_counts.entry(st.sender_jid.as_str()).or_insert(0) += 1;
+            let key = formatting::strip_jid_user(&st.sender_jid).to_string();
+            if !grouped.contains_key(&key) {
+                grouped_order.push(key.clone());
+            }
+            grouped.entry(key).or_default().push(st);
         }
-        for st in updates {
-            let active = selected_status_id == Some(st.id.as_str());
-            let sid = st.id.clone();
-            let seg_total = sender_counts.get(st.sender_jid.as_str()).copied().unwrap_or(1);
-            let seg_unseen = if active { 0 } else { seg_total };
-            let snippet = if st.body.trim().is_empty() {
-                st.media
-                    .as_ref()
-                    .map(|m| m.kind.sidebar_label().to_string())
-                    .unwrap_or_else(|| "Status update".to_string())
-            } else {
-                st.body.clone()
-            };
-            list = list.push(
-                button(
-                    row![
-                        stack![
-                            canvas_fx::status_ring_arcs(
-                                seg_total,
-                                seg_unseen,
-                                pal.accent,
-                                pal.text_muted,
-                                44.0,
-                            ),
-                            container(
-                                container(icons::icon(icons::STATUS, 16.0, pal.accent))
-                                    .center_x(Length::Fixed(34.0))
-                                    .center_y(Length::Fixed(34.0))
-                                    .style(move |_| container::Style {
-                                        background: Some(Background::Color(pal.accent_dim)),
-                                        border: Border {
-                                            radius: 17.0.into(),
-                                            ..Default::default()
-                                        },
-                                        ..Default::default()
-                                    }),
-                            )
-                            .center_x(Length::Fixed(44.0))
-                            .center_y(Length::Fixed(44.0)),
-                        ]
-                        .width(Length::Fixed(44.0))
-                        .height(Length::Fixed(44.0)),
-                        column![
-                            row![
-                                text(if st.sender_name.contains('@') {
-                                    formatting::format_jid_human(&st.sender_jid)
-                                } else {
-                                    st.sender_name.clone()
-                                })
-                                    .size(14)
-                                    .shaping(text::Shaping::Advanced)
-                                    .color(pal.text_primary),
-                                horizontal_space(),
-                                text(formatting::format_chat_list_time(st.ts))
-                                    .size(11)
-                                    .color(pal.text_muted),
-                            ]
-                            .align_y(Alignment::Center),
-                            text(snippet)
-                                .size(12)
-                                .shaping(text::Shaping::Advanced)
-                                .color(pal.text_muted),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(10),
+        let mut recent_groups: Vec<Vec<&'a StatusUpdateItem>> = Vec::new();
+        let mut viewed_groups: Vec<Vec<&'a StatusUpdateItem>> = Vec::new();
+        for key in grouped_order {
+            if let Some(items) = grouped.remove(&key) {
+                let has_unseen = items.iter().any(|st| !viewed_ids.contains(&st.id));
+                if has_unseen {
+                    recent_groups.push(items);
+                } else {
+                    viewed_groups.push(items);
+                }
+            }
+        }
+
+        let render_status_group = |items: &[&'a StatusUpdateItem]| -> Element<'a, UiMsg> {
+            let latest = items[0];
+            let target_st = items
+                .iter()
+                .copied()
+                .find(|st| !viewed_ids.contains(&st.id))
+                .unwrap_or(latest);
+            let active = selected_status_id
+                .is_some_and(|sel| items.iter().any(|st| st.id == sel));
+            let sid = target_st.id.clone();
+            let seg_total = items.len();
+            let seg_unseen = items.iter().filter(|st| !viewed_ids.contains(&st.id)).count();
+            let st = latest;
+            let display_name = resolved_names
+                .get(&st.sender_jid)
+                .cloned()
+                .unwrap_or_else(|| {
+                    if st.sender_name.contains('@') {
+                        formatting::format_jid_human(&st.sender_jid)
+                    } else {
+                        st.sender_name.clone()
+                    }
+                });
+            let thumb_handle = st
+                .media
+                .as_ref()
+                .and_then(|m| m.preview_path())
+                .and_then(|p| media_handles.get(p))
+                .cloned()
+                .or_else(|| avatars.get(&st.sender_jid).cloned())
+                .or_else(|| avatars.get(formatting::strip_jid_user(&st.sender_jid)).cloned());
+            let inner_circle: Element<'a, UiMsg> = if let Some(h) = thumb_handle {
+                container(
+                    image(h)
+                        .content_fit(ContentFit::Cover)
+                        .width(Length::Fixed(36.0))
+                        .height(Length::Fixed(36.0)),
                 )
-                .width(Length::Fill)
-                .padding([9, 10])
-                .style(move |_t, s| list_row_btn(pal, active, s))
-                .on_press(UiMsg::SelectStatusItem(Some(sid))),
+                .width(Length::Fixed(36.0))
+                .height(Length::Fixed(36.0))
+                .clip(true)
+                .style(|_| container::Style {
+                    border: Border { radius: 18.0.into(), ..Default::default() },
+                    ..Default::default()
+                })
+                .into()
+            } else {
+                let init = display_name
+                    .chars()
+                    .find(|c| c.is_alphanumeric())
+                    .unwrap_or('S')
+                    .to_ascii_uppercase()
+                    .to_string();
+                container(text(init).size(14).color(pal.accent))
+                    .center_x(Length::Fixed(36.0))
+                    .center_y(Length::Fixed(36.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(pal.accent_dim)),
+                        border: Border { radius: 18.0.into(), ..Default::default() },
+                        ..Default::default()
+                    })
+                    .into()
+            };
+            button(
+                row![
+                    stack![
+                        canvas_fx::status_ring_arcs(
+                            seg_total,
+                            seg_unseen,
+                            pal.accent,
+                            pal.text_muted,
+                            46.0,
+                        ),
+                        container(inner_circle)
+                            .center_x(Length::Fixed(46.0))
+                            .center_y(Length::Fixed(46.0)),
+                    ]
+                    .width(Length::Fixed(46.0))
+                    .height(Length::Fixed(46.0)),
+                    column![
+                        text(display_name)
+                            .size(14)
+                            .font(iced::Font {
+                                weight: iced::font::Weight::Medium,
+                                ..iced::Font::DEFAULT
+                            })
+                            .shaping(text::Shaping::Advanced)
+                            .color(pal.text_primary),
+                        text(formatting::format_chat_list_time(st.ts))
+                            .size(12)
+                            .color(pal.text_muted),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                ]
+                .align_y(Alignment::Center)
+                .spacing(12),
+            )
+            .width(Length::Fill)
+            .padding([8, 10])
+            .style(move |_t, s| list_row_btn(pal, active, s))
+            .on_press(UiMsg::SelectStatusItem(Some(sid)))
+            .into()
+        };
+
+        if !recent_groups.is_empty() {
+            list = list.push(
+                container(text("Recent").size(12).color(pal.text_muted)).padding([10, 12]),
             );
+            for grp in &recent_groups {
+                list = list.push(render_status_group(grp));
+            }
+        }
+        if !viewed_groups.is_empty() {
+            list = list.push(
+                container(text("Viewed").size(12).color(pal.text_muted)).padding([14, 12]),
+            );
+            for grp in &viewed_groups {
+                list = list.push(render_status_group(grp));
+            }
         }
     }
 
-    sidebar_shell(
+    sidebar_shell_with_action(
         pal,
         "Status",
         row![
-            button(
-                row![
-                    icons::icon(icons::PHOTO, 14.0, pal.accent),
-                    text("Photo").size(12).color(pal.text_primary),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(5),
-            )
-            .padding([6, 10])
-            .style(move |_t, s| subtle_btn(pal, s))
-            .on_press(UiMsg::PickStatusPhoto),
-            button(
-                row![
-                    icons::icon(icons::VIDEO, 14.0, pal.accent),
-                    text("Video").size(12).color(pal.text_primary),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(5),
-            )
-            .padding([6, 10])
-            .style(move |_t, s| subtle_btn(pal, s))
-            .on_press(UiMsg::PickStatusVideo),
-            button(
-                row![
-                    icons::icon(icons::MIC, 14.0, pal.accent),
-                    text("Voice").size(12).color(pal.text_primary),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(5),
-            )
-            .padding([6, 10])
-            .style(move |_t, s| subtle_btn(pal, s))
-            .on_press(UiMsg::PickStatusAudio),
+            button(icons::icon(icons::PLUS_CIRCLE, 19.0, pal.text_primary))
+                .padding(6)
+                .style(move |_t, s| list_row_btn(pal, false, s))
+                .on_press(UiMsg::SelectStatusItem(None)),
         ]
-        .spacing(8),
+        .spacing(4),
+        row![],
         scrollable(list).height(Length::Fill),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub fn view_status_detail<'a>(
     pal: Palette,
     updates: &'a [StatusUpdateItem],
     selected_status_id: Option<&'a str>,
+    resolved_sender_name: String,
+    is_own_status: bool,
     draft: &'a str,
     status_reply_draft: &'a str,
     selected_bg_argb: u32,
@@ -812,19 +882,34 @@ pub fn view_status_detail<'a>(
     selected_font: StatusFont,
     pending_media: Option<&'a (PathBuf, bool, Option<image::Handle>)>,
     media_handles: &'a HashMap<PathBuf, image::Handle>,
-    status_viewers: Vec<StatusViewerRow>,
+    status_video_frame: Option<&'a image::Handle>,
+    status_video_playing: bool,
+    status_video_muted: bool,
+    status_viewers: Vec<(String, i64)>,
 ) -> Element<'a, UiMsg> {
-    if let Some((idx, st)) = selected_status_id
+    if let Some((_idx, st)) = selected_status_id
         .and_then(|id| updates.iter().enumerate().find(|(_, u)| u.id == id))
     {
-        let display_sender = if st.sender_name.contains('@') {
+        let display_sender = if !resolved_sender_name.trim().is_empty() {
+            resolved_sender_name
+        } else if st.sender_name.contains('@') {
             formatting::format_jid_human(&st.sender_jid)
         } else {
             st.sender_name.clone()
         };
+        // Show progress segments for this contact's statuses only.
+        let sender_user = formatting::strip_jid_user(&st.sender_jid);
+        let sender_items: Vec<&StatusUpdateItem> = updates
+            .iter()
+            .filter(|u| formatting::strip_jid_user(&u.sender_jid) == sender_user)
+            .collect();
+        let sender_idx = sender_items
+            .iter()
+            .position(|u| u.id == st.id)
+            .unwrap_or(0);
         let mut progress_bars = row![].spacing(4).width(Length::Fill);
-        for i in 0..updates.len().min(12) {
-            let bar_color = if i <= idx { pal.accent } else { pal.border_subtle };
+        for i in 0..sender_items.len().max(1).min(12) {
+            let bar_color = if i <= sender_idx { pal.accent } else { pal.border_subtle };
             progress_bars = progress_bars.push(
                 container(text(""))
                     .width(Length::Fill)
@@ -839,66 +924,103 @@ pub fn view_status_detail<'a>(
                     }),
             );
         }
-        let mut viewer = column![
-            progress_bars,
-            row![
-                column![
-                    text(display_sender)
-                        .size(18)
-                        .shaping(text::Shaping::Advanced)
-                        .color(pal.text_primary),
-                    text(format!(
-                        "{} at {}",
-                        formatting::format_date_divider(st.ts),
-                        formatting::format_local_time(st.ts)
-                    ))
-                    .size(12)
-                    .color(pal.text_muted),
-                ]
-                .spacing(2),
-                horizontal_space(),
-                button(icons::icon(icons::CHEVRON_LEFT, 16.0, pal.text_primary))
-                    .padding([6, 8])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::StepStatus(-1)),
-                button(icons::icon(icons::CHEVRON_RIGHT, 16.0, pal.text_primary))
-                    .padding([6, 8])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::StepStatus(1)),
-                button(text("Story viewer").size(12).color(pal.on_accent))
-                    .padding([6, 12])
-                    .style(move |_t, s| primary_btn(pal, s))
-                    .on_press(UiMsg::OpenStoryViewer),
-                button(text("Mute user").size(12).color(pal.text_muted))
-                    .padding([6, 10])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::MuteUserStatus(st.sender_jid.clone(), true)),
+        let mut top_actions = row![
+            column![
+                text(display_sender)
+                    .size(18)
+                    .shaping(text::Shaping::Advanced)
+                    .color(pal.text_primary),
+                text(format!(
+                    "{} at {}",
+                    formatting::format_date_divider(st.ts),
+                    formatting::format_local_time(st.ts)
+                ))
+                .size(12)
+                .color(pal.text_muted),
+            ]
+            .spacing(2),
+            horizontal_space(),
+            button(icons::icon(icons::CHEVRON_LEFT, 16.0, pal.text_primary))
+                .padding([6, 8])
+                .style(move |_t, s| subtle_btn(pal, s))
+                .on_press(UiMsg::StepStatus(-1)),
+            button(icons::icon(icons::CHEVRON_RIGHT, 16.0, pal.text_primary))
+                .padding([6, 8])
+                .style(move |_t, s| subtle_btn(pal, s))
+                .on_press(UiMsg::StepStatus(1)),
+            button(text("Story viewer").size(12).color(pal.on_accent))
+                .padding([6, 12])
+                .style(move |_t, s| primary_btn(pal, s))
+                .on_press(UiMsg::OpenStoryViewer),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(6);
+        if is_own_status {
+            top_actions = top_actions.push(
                 button(text("Delete").size(12).color(pal.danger))
                     .padding([6, 10])
                     .style(move |_t, s| subtle_btn(pal, s))
                     .on_press(UiMsg::RevokeStatusItem(st.id.clone())),
-                button(text("Post my status").size(12).color(pal.accent))
-                    .padding([6, 12])
+            );
+        } else {
+            top_actions = top_actions.push(
+                button(text("Mute user").size(12).color(pal.text_muted))
+                    .padding([6, 10])
                     .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::SelectStatusItem(None)),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(6),
-        ]
-        .spacing(16);
+                    .on_press(UiMsg::MuteUserStatus(st.sender_jid.clone(), true)),
+            );
+        }
+        top_actions = top_actions.push(
+            button(text("Post my status").size(12).color(pal.accent))
+                .padding([6, 12])
+                .style(move |_t, s| subtle_btn(pal, s))
+                .on_press(UiMsg::SelectStatusItem(None)),
+        );
+        let mut viewer = column![progress_bars, top_actions].spacing(16);
 
         if let Some(att) = &st.media {
-            let thumb_handle = att.preview_path().and_then(|p| media_handles.get(p)).cloned();
-            if let Some(h) = thumb_handle {
+            let is_video = att.kind == MediaKind::Video;
+            let display_handle = if is_video {
+                status_video_frame
+                    .cloned()
+                    .or_else(|| att.preview_path().and_then(|p| media_handles.get(p)).cloned())
+            } else {
+                att.preview_path().and_then(|p| media_handles.get(p)).cloned()
+            };
+            if let Some(h) = display_handle {
                 viewer = viewer.push(
                     container(
                         image(h)
                             .content_fit(ContentFit::Contain)
                             .width(Length::Fill)
-                            .height(Length::Fixed(360.0)),
+                            .height(Length::Fixed(420.0)),
                     )
                     .width(Length::Fill)
                     .style(move |_| inner_surface(pal)),
+                );
+            }
+            if is_video && status_video_frame.is_some() {
+                viewer = viewer.push(
+                    row![
+                        button(
+                            text(if status_video_playing { "Pause" } else { "Play" })
+                                .size(12)
+                                .color(pal.on_accent),
+                        )
+                        .padding([6, 14])
+                        .style(move |_t, s| primary_btn(pal, s))
+                        .on_press(UiMsg::ToggleActiveVideoPlay),
+                        button(
+                            text(if status_video_muted { "Unmute" } else { "Mute" })
+                                .size(12)
+                                .color(pal.text_primary),
+                        )
+                        .padding([6, 12])
+                        .style(move |_t, s| subtle_btn(pal, s))
+                        .on_press(UiMsg::ToggleVideoMute),
+                    ]
+                    .align_y(Alignment::Center)
+                    .spacing(8),
                 );
             }
             if let Some(lp) = &att.local_path {
@@ -948,40 +1070,44 @@ pub fn view_status_detail<'a>(
                 .style(move |_| inner_surface(pal)),
             );
         }
-        viewer = viewer.push(
-            row![
-                text_input("Reply to this status...", status_reply_draft)
-                    .on_input(UiMsg::StatusReplyDraftChanged)
-                    .on_submit(UiMsg::SendStatusReply)
-                    .padding(9)
-                    .style(move |_t, s| input_style(pal, s)),
-                button(text("Like").size(12).color(pal.accent))
-                    .padding([9, 14])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::LikeStatus(st.id.clone(), st.sender_jid.clone())),
-                button(text("Reply").size(12).color(pal.on_accent))
-                    .padding([9, 16])
-                    .style(move |_t, s| primary_btn(pal, s))
-                    .on_press(UiMsg::SendStatusReply),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(8),
-        );
-        if !status_viewers.is_empty() {
+        if !is_own_status {
+            viewer = viewer.push(
+                row![
+                    text_input("Reply to this status...", status_reply_draft)
+                        .on_input(UiMsg::StatusReplyDraftChanged)
+                        .on_submit(UiMsg::SendStatusReply)
+                        .padding(9)
+                        .style(move |_t, s| input_style(pal, s)),
+                    button(text("Like").size(12).color(pal.accent))
+                        .padding([9, 14])
+                        .style(move |_t, s| subtle_btn(pal, s))
+                        .on_press(UiMsg::LikeStatus(st.id.clone(), st.sender_jid.clone())),
+                    button(text("Reply").size(12).color(pal.on_accent))
+                        .padding([9, 16])
+                        .style(move |_t, s| primary_btn(pal, s))
+                        .on_press(UiMsg::SendStatusReply),
+                ]
+                .align_y(Alignment::Center)
+                .spacing(8),
+            );
+        }
+        // Viewed-by list is strictly for YOUR OWN status updates (never shown on other people's statuses).
+        if is_own_status && !status_viewers.is_empty() {
             let mut viewers_col = column![
                 text(format!("Viewed by {}", status_viewers.len()))
                     .size(12)
                     .color(pal.accent),
             ]
             .spacing(4);
-            for v in status_viewers.iter().take(20) {
+            for (viewer_name, ts) in status_viewers.iter().take(20) {
                 viewers_col = viewers_col.push(
                     row![
-                        text(formatting::format_jid_human(&v.viewer_jid))
+                        text(viewer_name.clone())
                             .size(12)
+                            .shaping(text::Shaping::Advanced)
                             .color(pal.text_primary),
                         horizontal_space(),
-                        text(formatting::format_chat_list_time(v.ts))
+                        text(formatting::format_chat_list_time(*ts))
                             .size(11)
                             .color(pal.text_muted),
                     ]
@@ -1156,6 +1282,17 @@ pub fn view_status_detail<'a>(
                 .padding([7, 12])
                 .style(move |_t, s| subtle_btn(pal, s))
                 .on_press(UiMsg::PickStatusVideo),
+                button(
+                    row![
+                        icons::icon(icons::MIC, 14.0, pal.accent),
+                        text("Voice").size(12).color(pal.text_primary),
+                    ]
+                    .align_y(Alignment::Center)
+                    .spacing(6),
+                )
+                .padding([7, 12])
+                .style(move |_t, s| subtle_btn(pal, s))
+                .on_press(UiMsg::PickStatusAudio),
                 horizontal_space(),
                 button(text("Publish status").size(13).color(pal.on_accent))
                     .padding([8, 18])
@@ -1351,17 +1488,22 @@ pub fn view_channels_sidebar<'a>(
             } else {
                 "Click to open feed".to_string()
             };
-            let ch_av: Element<'a, UiMsg> = if let Some(h) = avatars.get(&ch.jid).cloned() {
+            let ch_av_handle = avatars
+                .get(&ch.jid)
+                .or_else(|| avatars.get(formatting::strip_jid_user(&ch.jid)))
+                .cloned();
+            let ch_av: Element<'a, UiMsg> = if let Some(h) = ch_av_handle {
                 container(
                     image(h)
-                        .content_fit(ContentFit::Contain)
-                        .width(Length::Fixed(40.0))
-                        .height(Length::Fixed(40.0)),
+                        .content_fit(ContentFit::Cover)
+                        .width(Length::Fixed(44.0))
+                        .height(Length::Fixed(44.0)),
                 )
-                .width(Length::Fixed(40.0))
-                .height(Length::Fixed(40.0))
+                .width(Length::Fixed(44.0))
+                .height(Length::Fixed(44.0))
+                .clip(true)
                 .style(|_| container::Style {
-                    border: Border { radius: 20.0.into(), ..Default::default() },
+                    border: Border { radius: 22.0.into(), ..Default::default() },
                     ..Default::default()
                 })
                 .into()
@@ -1374,11 +1516,11 @@ pub fn view_channels_sidebar<'a>(
                     .to_ascii_uppercase()
                     .to_string();
                 container(text(init).size(15).color(pal.accent))
-                    .center_x(Length::Fixed(40.0))
-                    .center_y(Length::Fixed(40.0))
+                    .center_x(Length::Fixed(44.0))
+                    .center_y(Length::Fixed(44.0))
                     .style(move |_| container::Style {
                         background: Some(Background::Color(pal.accent_dim)),
-                        border: Border { radius: 20.0.into(), ..Default::default() },
+                        border: Border { radius: 22.0.into(), ..Default::default() },
                         ..Default::default()
                     })
                     .into()
@@ -2335,6 +2477,8 @@ fn format_follower_count(n: u64) -> String {
 pub fn view_communities_sidebar<'a>(
     pal: Palette,
     communities: &'a [CommunityItem],
+    avatars: &'a HashMap<String, image::Handle>,
+    chats: &'a [ChatRow],
     selected_jid: Option<&'a str>,
     loading: bool,
     error: Option<&'a str>,
@@ -2380,40 +2524,157 @@ pub fn view_communities_sidebar<'a>(
         for comm in communities {
             let active = selected_jid == Some(comm.jid.as_str());
             let cjid = comm.jid.clone();
-            list = list.push(
+            let cjid_view_all = comm.jid.clone();
+            let comm_av_handle = avatars
+                .get(&comm.jid)
+                .or_else(|| avatars.get(formatting::strip_jid_user(&comm.jid)))
+                .cloned();
+            let comm_icon: Element<'a, UiMsg> = if let Some(h) = comm_av_handle {
+                container(
+                    image(h)
+                        .content_fit(ContentFit::Cover)
+                        .width(Length::Fixed(42.0))
+                        .height(Length::Fixed(42.0)),
+                )
+                .width(Length::Fixed(42.0))
+                .height(Length::Fixed(42.0))
+                .clip(true)
+                .style(|_| container::Style {
+                    border: Border { radius: 10.0.into(), ..Default::default() },
+                    ..Default::default()
+                })
+                .into()
+            } else {
+                container(icons::icon(icons::COMMUNITIES, 18.0, pal.accent))
+                    .center_x(Length::Fixed(42.0))
+                    .center_y(Length::Fixed(42.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(pal.accent_dim)),
+                        border: Border { radius: 10.0.into(), ..Default::default() },
+                        ..Default::default()
+                    })
+                    .into()
+            };
+
+            let mut block = column![
                 button(
                     row![
-                        container(icons::icon(icons::COMMUNITIES, 18.0, pal.accent))
-                            .center_x(Length::Fixed(40.0))
-                            .center_y(Length::Fixed(40.0))
-                            .style(move |_| container::Style {
-                                background: Some(Background::Color(pal.accent_dim)),
-                                border: Border {
-                                    radius: 12.0.into(),
-                                    ..Default::default()
-                                },
-                                ..Default::default()
-                            }),
-                        column![
-                            text(&comm.name)
-                                .size(14)
-                                .shaping(text::Shaping::Advanced)
-                                .color(pal.text_primary),
-                            text(format!("{} subgroup(s)", comm.subgroups.len()))
-                                .size(12)
-                                .color(pal.text_muted),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
+                        comm_icon,
+                        text(&comm.name)
+                            .size(14)
+                            .font(iced::Font {
+                                weight: iced::font::Weight::Semibold,
+                                ..iced::Font::DEFAULT
+                            })
+                            .shaping(text::Shaping::Advanced)
+                            .color(pal.text_primary),
                     ]
                     .align_y(Alignment::Center)
-                    .spacing(10),
+                    .spacing(12),
                 )
                 .width(Length::Fill)
-                .padding([9, 10])
+                .padding([8, 8])
                 .style(move |_t, s| list_row_btn(pal, active, s))
                 .on_press(UiMsg::SelectCommunity(cjid)),
+            ]
+            .spacing(2);
+
+            // Show inline Announcements + up to 2 subgroups with real avatars & latest preview (WhatsApp Web parity).
+            for (sg_jid, sg_name) in comm.subgroups.iter().take(3) {
+                let chat_match = chats.iter().find(|c| c.jid.as_str() == sg_jid.as_str());
+                let preview_txt = chat_match
+                    .map(|c| c.last_preview.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Open subgroup");
+                let ts_str = chat_match
+                    .filter(|c| c.last_ts > 0)
+                    .map(|c| formatting::format_chat_list_time(c.last_ts))
+                    .unwrap_or_default();
+                let sg_av_handle = avatars
+                    .get(sg_jid)
+                    .or_else(|| avatars.get(formatting::strip_jid_user(sg_jid)))
+                    .cloned();
+                let is_announce = sg_name.eq_ignore_ascii_case("Announcements")
+                    || sg_name.eq_ignore_ascii_case("Pengumuman");
+                let sg_icon: Element<'a, UiMsg> = if let Some(h) = sg_av_handle {
+                    container(
+                        image(h)
+                            .content_fit(ContentFit::Cover)
+                            .width(Length::Fixed(34.0))
+                            .height(Length::Fixed(34.0)),
+                    )
+                    .width(Length::Fixed(34.0))
+                    .height(Length::Fixed(34.0))
+                    .clip(true)
+                    .style(|_| container::Style {
+                        border: Border { radius: 17.0.into(), ..Default::default() },
+                        ..Default::default()
+                    })
+                    .into()
+                } else {
+                    container(icons::icon(
+                        if is_announce { icons::BROADCAST } else { icons::COMMUNITIES },
+                        15.0,
+                        pal.accent,
+                    ))
+                    .center_x(Length::Fixed(34.0))
+                    .center_y(Length::Fixed(34.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(pal.accent_dim)),
+                        border: Border { radius: if is_announce { 8.0 } else { 17.0 }.into(), ..Default::default() },
+                        ..Default::default()
+                    })
+                    .into()
+                };
+                let sg_open_jid = Jid::new(sg_jid.clone());
+                block = block.push(
+                    button(
+                        row![
+                            sg_icon,
+                            column![
+                                row![
+                                    text(sg_name)
+                                        .size(13)
+                                        .shaping(text::Shaping::Advanced)
+                                        .color(pal.text_primary),
+                                    horizontal_space(),
+                                    text(ts_str).size(11).color(pal.text_muted),
+                                ]
+                                .align_y(Alignment::Center),
+                                text(preview_txt)
+                                    .size(11)
+                                    .shaping(text::Shaping::Advanced)
+                                    .color(pal.text_muted),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                        ]
+                        .align_y(Alignment::Center)
+                        .spacing(10),
+                    )
+                    .width(Length::Fill)
+                    .padding([6, 10])
+                    .style(move |_t, s| list_row_btn(pal, false, s))
+                    .on_press(UiMsg::SelectChat(sg_open_jid)),
+                );
+            }
+
+            block = block.push(
+                button(text("View all").size(12).color(pal.accent))
+                    .padding([6, 14])
+                    .style(move |_t, s| list_row_btn(pal, false, s))
+                    .on_press(UiMsg::SelectCommunity(cjid_view_all)),
             );
+            block = block.push(
+                container(text(""))
+                    .width(Length::Fill)
+                    .height(Length::Fixed(1.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(pal.border_subtle)),
+                        ..Default::default()
+                    }),
+            );
+            list = list.push(block);
         }
     }
 

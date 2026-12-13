@@ -347,8 +347,8 @@ pub fn view_attach_menu_overlay<'a>(
     container(
         column![
             vertical_space(),
-            row![card, horizontal_space()].padding([0, 18]),
-            vertical_space().height(Length::Fixed(64.0 - slide_bottom)),
+            row![card, horizontal_space()].padding([0, 8]),
+            vertical_space().height(Length::Fixed((12.0 - slide_bottom).max(0.0))),
         ]
         .padding([0, 0]),
     )
@@ -707,8 +707,8 @@ pub fn view_picker_overlay<'a>(
     container(
         column![
             vertical_space(),
-            row![card, horizontal_space()].padding([0, 18]),
-            vertical_space().height(Length::Fixed(64.0 - slide_bottom)),
+            row![card, horizontal_space()].padding([0, 8]),
+            vertical_space().height(Length::Fixed((12.0 - slide_bottom).max(0.0))),
         ],
     )
     .width(Length::Fill)
