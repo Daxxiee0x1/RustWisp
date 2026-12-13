@@ -1,0 +1,399 @@
+name: Release RustWisp
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --features voip-camera
+
+      - name: Prepare direct standalone EXE
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -Force target\release\rustwisp.exe dist\rustwisp-windows-x64.exe
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          function Find-Iscc {
+            $cmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            $candidates = @(
+              "C:\Program Files\Inno Setup 7\ISCC.exe",
+              "C:\Program Files (x86)\Inno Setup 7\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe",
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            )
+            foreach ($p in $candidates) {
+              if (Test-Path $p) { return $p }
+            }
+            return $null
+          }
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe not found after installing Inno Setup"
+          }
+          & $iscc installer\setup.iss
+          Move-Item -Force dist\rustwisp-setup.exe dist\rustwisp-windows-x64-setup.exe
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustwisp-windows
+          path: |
+            dist/rustwisp-windows-x64.exe
+            dist/rustwisp-windows-x64-setup.exe
+
+  build-linux:
+    name: Build Linux (x64)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libasound2-dev libv4l-dev libclang-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build and package Linux bundle
+        run: |
+          chmod +x build-linux.sh
+          ./build-linux.sh
+          mv dist/rustwisp-linux.tar.gz dist/rustwisp-linux-x64.tar.gz
+
+      - name: Build Debian/Ubuntu setup installer (.deb)
+        run: |
+          VER=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          PKG="dist/deb-root"
+          rm -rf "$PKG"
+          mkdir -p "$PKG/DEBIAN" \
+            "$PKG/usr/bin" \
+            "$PKG/usr/share/applications" \
+            "$PKG/usr/share/icons/hicolor/256x256/apps" \
+            "$PKG/usr/share/icons/hicolor/512x512/apps" \
+            "$PKG/usr/share/icons/hicolor/scalable/apps"
+          install -m 755 target/release/rustwisp "$PKG/usr/bin/rustwisp"
+          install -m 644 installer/rustwisp.desktop "$PKG/usr/share/applications/rustwisp.desktop"
+          install -m 644 assets/rustwisp.png "$PKG/usr/share/icons/hicolor/256x256/apps/rustwisp.png"
+          install -m 644 assets/rustwisp_512.png "$PKG/usr/share/icons/hicolor/512x512/apps/rustwisp.png"
+          install -m 644 assets/rustwisp.svg "$PKG/usr/share/icons/hicolor/scalable/apps/rustwisp.svg"
+          cat > "$PKG/DEBIAN/control" <<EOF
+          Package: rustwisp
+          Version: ${VER}
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Depends: libasound2
+          Maintainer: RustWisp Contributors
+          Description: Ultra-low-RAM pure native Rust WhatsApp desktop client
+           Zero Chromium, zero WebView, zero telemetry. Built with iced + wgpu.
+          EOF
+          dpkg-deb --build --root-owner-group "$PKG" dist/rustwisp-linux-x64.deb
+
+      - name: Build direct-run Linux AppImage (.AppImage)
+        run: |
+          APPDIR="dist/RustWisp.AppDir"
+          rm -rf "$APPDIR"
+          mkdir -p "$APPDIR/usr/bin" \
+            "$APPDIR/usr/share/applications" \
+            "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+          install -m 755 target/release/rustwisp "$APPDIR/usr/bin/rustwisp"
+          install -m 644 installer/rustwisp.desktop "$APPDIR/rustwisp.desktop"
+          install -m 644 installer/rustwisp.desktop "$APPDIR/usr/share/applications/rustwisp.desktop"
+          install -m 644 assets/rustwisp.png "$APPDIR/rustwisp.png"
+          install -m 644 assets/rustwisp.png "$APPDIR/.DirIcon"
+          install -m 644 assets/rustwisp.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/rustwisp.png"
+          cat > "$APPDIR/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/rustwisp" "$@"
+          EOF
+          chmod +x "$APPDIR/AppRun"
+          curl -fsSL -o /tmp/appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x /tmp/appimagetool
+          ARCH=x86_64 /tmp/appimagetool --appimage-extract-and-run "$APPDIR" dist/RustWisp-linux-x64.AppImage
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustwisp-linux
+          path: |
+            dist/RustWisp-linux-x64.AppImage
+            dist/rustwisp-linux-x64.deb
+            dist/rustwisp-linux-x64.tar.gz
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x64
+            target: x86_64-apple-darwin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.arch }}
+
+      - name: Build binary and bundle RustWisp.app + DMG + PKG installer
+        run: |
+          cargo build --release --features voip-camera --target ${{ matrix.target }}
+          APP_BUNDLE="dist/RustWisp.app"
+          DMG_STAGE="dist/dmg-stage"
+          rm -rf "$APP_BUNDLE" "$DMG_STAGE"
+          mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$DMG_STAGE"
+          cp "target/${{ matrix.target }}/release/rustwisp" "$APP_BUNDLE/Contents/MacOS/rustwisp"
+          chmod +x "$APP_BUNDLE/Contents/MacOS/rustwisp"
+          cp installer/Info.plist "$APP_BUNDLE/Contents/Info.plist"
+          cp assets/rustwisp.icns "$APP_BUNDLE/Contents/Resources/rustwisp.icns"
+          codesign --force --deep --sign - "$APP_BUNDLE" || true
+          # 1. macOS Drag-to-Applications DMG
+          cp -R "$APP_BUNDLE" "$DMG_STAGE/RustWisp.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          DMG_PATH="dist/RustWisp-macos-${{ matrix.arch }}.dmg"
+          rm -f "$DMG_PATH"
+          hdiutil create -volname "RustWisp" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
+          # 2. macOS Click-Through Setup Installer (.pkg -> installs into /Applications/RustWisp.app)
+          VER=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          pkgbuild \
+            --component "$APP_BUNDLE" \
+            --install-location /Applications \
+            --identifier app.rustwisp.desktop \
+            --version "$VER" \
+            "dist/RustWisp-macos-${{ matrix.arch }}-setup.pkg"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustwisp-macos-${{ matrix.arch }}
+          path: |
+            dist/RustWisp-macos-${{ matrix.arch }}.dmg
+            dist/RustWisp-macos-${{ matrix.arch }}-setup.pkg
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Update Scoop, Homebrew Cask, and Winget manifests with real hashes
+        env:
+          REPO_SLUG: ${{ github.repository }}
+          REL_TAG: ${{ steps.meta.outputs.tag }}
+          REL_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          WIN_EXE_SHA=$(sha256sum release-assets/rustwisp-windows-x64.exe | awk '{print $1}')
+          WIN_SETUP_SHA=$(sha256sum release-assets/rustwisp-windows-x64-setup.exe | awk '{print toupper($1)}')
+          MAC_ARM_SHA=$(sha256sum release-assets/RustWisp-macos-arm64.dmg | awk '{print $1}')
+          MAC_X64_SHA=$(sha256sum release-assets/RustWisp-macos-x64.dmg | awk '{print $1}')
+
+          cat > bucket/rustwisp.json <<EOF
+          {
+              "version": "${REL_VER}",
+              "description": "Pure native Rust desktop client for WhatsApp (zero WebView, ultra-low RAM, zero telemetry)",
+              "homepage": "https://github.com/${REPO_SLUG}",
+              "license": "MIT",
+              "architecture": {
+                  "64bit": {
+                      "url": "https://github.com/${REPO_SLUG}/releases/download/${REL_TAG}/rustwisp-windows-x64.exe#/rustwisp.exe",
+                      "hash": "${WIN_EXE_SHA}"
+                  }
+              },
+              "bin": "rustwisp.exe",
+              "shortcuts": [
+                  [
+                      "rustwisp.exe",
+                      "RustWisp"
+                  ]
+              ],
+              "checkver": "github",
+              "autoupdate": {
+                  "architecture": {
+                      "64bit": {
+                          "url": "https://github.com/${REPO_SLUG}/releases/download/v\$version/rustwisp-windows-x64.exe#/rustwisp.exe"
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > Casks/rustwisp.rb <<EOF
+          cask "rustwisp" do
+            arch arm: "arm64", intel: "x64"
+
+            version "${REL_VER}"
+            sha256 arm:   "${MAC_ARM_SHA}",
+                   intel: "${MAC_X64_SHA}"
+
+            url "https://github.com/${REPO_SLUG}/releases/download/v#{version}/RustWisp-macos-#{arch}.dmg"
+            name "RustWisp"
+            desc "Pure native Rust desktop client for WhatsApp (zero WebView, zero telemetry)"
+            homepage "https://github.com/${REPO_SLUG}"
+
+            livecheck do
+              url :url
+              strategy :github_latest
+            end
+
+            app "RustWisp.app"
+
+            zap trash: [
+              "~/Library/Application Support/RustWisp",
+              "~/Library/LaunchAgents/app.rustwisp.desktop.plist",
+            ]
+          end
+          EOF
+
+          cat > winget/RustWisp.RustWisp.yaml <<EOF
+          # yaml-language-server: \$schema=https://aka.ms/winget-manifest.version.1.6.0.schema.json
+
+          PackageIdentifier: RustWisp.RustWisp
+          PackageVersion: ${REL_VER}
+          DefaultLocale: en-US
+          ManifestType: version
+          ManifestVersion: 1.6.0
+          EOF
+
+          cat > winget/RustWisp.RustWisp.installer.yaml <<EOF
+          # yaml-language-server: \$schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+          PackageIdentifier: RustWisp.RustWisp
+          PackageVersion: ${REL_VER}
+          InstallerType: inno
+          Scope: user
+          InstallModes:
+            - interactive
+            - silent
+            - silentWithProgress
+          InstallerSwitches:
+            Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+            SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
+          UpgradeBehavior: install
+          Installers:
+            - Architecture: x64
+              InstallerUrl: https://github.com/${REPO_SLUG}/releases/download/${REL_TAG}/rustwisp-windows-x64-setup.exe
+              InstallerSha256: ${WIN_SETUP_SHA}
+          ManifestType: installer
+          ManifestVersion: 1.6.0
+          EOF
+
+          cat > winget/RustWisp.RustWisp.locale.en-US.yaml <<EOF
+          # yaml-language-server: \$schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+          PackageIdentifier: RustWisp.RustWisp
+          PackageVersion: ${REL_VER}
+          PackageLocale: en-US
+          Publisher: RustWisp Contributors
+          PublisherUrl: https://github.com/${REPO_SLUG}
+          PublisherSupportUrl: https://github.com/${REPO_SLUG}/issues
+          PackageName: RustWisp
+          PackageUrl: https://github.com/${REPO_SLUG}
+          License: MIT
+          LicenseUrl: https://github.com/${REPO_SLUG}/blob/main/LICENSE
+          ShortDescription: Ultra-low-RAM pure native Rust desktop client for WhatsApp (zero WebView, zero telemetry).
+          Tags:
+            - whatsapp
+            - messenger
+            - chat
+            - rust
+            - native
+          ManifestType: defaultLocale
+          ManifestVersion: 1.6.0
+          EOF
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/rustwisp.json Casks/rustwisp.rb winget/
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): update Scoop, Homebrew, and Winget manifests for ${REL_TAG} [skip ci]"
+            git push origin HEAD:main || true
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: RustWisp ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: release-assets/*

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=RustWisp
+Comment=Ultra-low-RAM native Rust WhatsApp desktop client (zero WebView, zero telemetry)
+Exec=rustwisp
+Icon=rustwisp
+Terminal=false
+StartupNotify=true
+StartupWMClass=rustwisp
+Categories=Network;InstantMessaging;Chat;
+Keywords=whatsapp;chat;messenger;rust;rustwisp;

@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: RustWisp.RustWisp
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: RustWisp Contributors
+PublisherUrl: https://github.com/Daxxiee0x1/RustWisp
+PublisherSupportUrl: https://github.com/Daxxiee0x1/RustWisp/issues
+PackageName: RustWisp
+PackageUrl: https://github.com/Daxxiee0x1/RustWisp
+License: MIT
+LicenseUrl: https://github.com/Daxxiee0x1/RustWisp/blob/main/LICENSE
+ShortDescription: Ultra-low-RAM pure native Rust desktop client for WhatsApp (zero WebView, zero telemetry).
+Tags:
+  - whatsapp
+  - messenger
+  - chat
+  - rust
+  - native
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

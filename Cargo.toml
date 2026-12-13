@@ -1,0 +1,61 @@
+[package]
+name = "rustwisp"
+version = "1.0.0"
+edition = "2024"
+description = "RustWisp - Pure native Rust desktop messenger for WhatsApp (iced + wgpu, zero WebView, zero telemetry)"
+repository = "https://github.com/Daxxiee0x1/RustWisp"
+homepage = "https://github.com/Daxxiee0x1/RustWisp"
+
+[features]
+default = []
+# Optional libopus PCM adapter (eliminates MLOW talkspurt clipping; requires CMake/libopus on Windows).
+voip-opus = ["whatsapp-rust/voip-libopus"]
+# Optional SHORTCAKE passkey linking flow.
+passkey = ["whatsapp-rust/passkey"]
+# Optional native webcam capture for VoIP video calls (Windows Media Foundation / macOS AVFoundation / Linux V4L2).
+voip-camera = ["dep:nokhwa"]
+# Optional CPU renderer (`ICED_BACKEND=tiny-skia`) to eliminate ~80 MB DX12 GPU driver overhead on Windows.
+low-ram = ["iced/tiny-skia"]
+
+[dependencies]
+iced = { version = "0.13", features = ["tokio", "wgpu", "qr_code", "svg", "image", "canvas", "advanced"] }
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time"] }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust.git", rev = "9801bc7ee9df4affa17fee141b4b1c300c5ff404", features = ["voip-mlow", "voip-relay-native"] }
+openh264 = "0.9"
+nokhwa = { version = "0.10", optional = true, features = ["input-native"] }
+cpal = "0.18"
+ringbuf = "0.6"
+rusqlite = { version = "0.43", features = ["bundled"] }
+rfd = "0.15"
+emojis = "0.6"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+arboard = "3"
+mousiki = "0.2"
+ogg = "0.9"
+symphonia = { version = "0.5", default-features = false, features = ["ogg", "mp3", "wav", "pcm", "aac", "isomp4"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+jiff = "1.1"
+anyhow = "1.0"
+hayro = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+roxmltree = "0.21"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+tray-icon = "0.21"
+xcap = "0.10"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", default-features = false, features = ["blocking", "tokio", "ayatana"] }
+x11rb = { version = "0.13", default-features = false }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

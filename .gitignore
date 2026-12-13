@@ -1,0 +1,23 @@
+# Rust build outputs
+/target
+/dist
+**/*.rs.bk
+*.pdb
+
+# Local WhatsApp sessions & SQLite databases (never commit!)
+*.db
+*.db-wal
+*.db-shm
+accounts.json
+/accounts/
+/media/
+/stickers/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
