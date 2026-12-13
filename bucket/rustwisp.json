@@ -6,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/Daxxiee0x1/RustWisp/releases/download/v1.0.0/rustwisp-windows-x64.exe#/rustwisp.exe",
-            "hash": "REPLACE_BY_RELEASE_WORKFLOW"
+            "hash": "3dd21bbb1cdcd3b67fa01bb96030b05fa287de660153999e477ab5127305592d"
         }
     },
     "bin": "rustwisp.exe",

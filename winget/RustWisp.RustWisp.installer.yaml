@@ -15,6 +15,6 @@ UpgradeBehavior: install
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/Daxxiee0x1/RustWisp/releases/download/v1.0.0/rustwisp-windows-x64-setup.exe
-    InstallerSha256: REPLACE_BY_RELEASE_WORKFLOW
+    InstallerSha256: 9638F9BA35B401C84A2E5C6A99D2A31F04CF712CC0F5213B0EE32EA32E42FE33
 ManifestType: installer
 ManifestVersion: 1.6.0
