@@ -1,228 +1,366 @@
-use crate::emoji_sprites;
-use crate::formatting;
-use crate::store::sqlite::ChatRow;
-use crate::types::{
-    AccountKind, BusinessLabel, CallLogEntry, CatalogCollection, CatalogProduct, ChannelItem,
-    ChannelPost, CommunityItem, CommunitySubgroupItem, DirectoryChannelItem, Jid, OrderSummary,
-    MediaKind, QuickReply, StatusAudience, StatusFont, StatusUpdateItem,
-};
-use crate::ui::app::UiMsg;
-use crate::ui::canvas_fx;
-use crate::ui::icons;
-use crate::ui::message_view;
-use crate::ui::palette::{label_color, Palette};
-use iced::widget::{
-    button, canvas, column, container, horizontal_space, image, row, scrollable, stack, text,
-    text_input,
-};
-use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length};
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+//! Phase 3 — 1:1 2-Column Split-Pane Ecosystem & WhatsApp Business Views matching GitHub RustWisp.
+//! Preserves 100% of all GPUI backend `WaCommand` bindings across Calls, Channels, Communities,
+//! Business Tools (Profile/Hours/Catalog/Collections/Orders/Away/Greeting/AI Modes/Labels/Quick Replies/CRM/Team),
+//! CTWA Advertise, Broadcast Campaigns, Meta AI & Sharable Events, and Starred Messages.
 
-pub struct BusinessSuiteExtras<'a> {
-    pub away_enabled: bool,
-    pub away_text: &'a str,
-    pub greeting_enabled: bool,
-    pub greeting_text: &'a str,
-    pub schedule_days: [bool; 7],
-    pub schedule_open_draft: &'a str,
-    pub schedule_close_draft: &'a str,
-    pub schedule_24h: bool,
-    pub schedule_note_draft: &'a str,
-    pub prod_name_draft: &'a str,
-    pub prod_price_draft: &'a str,
-    pub prod_currency_draft: &'a str,
-    pub prod_desc_draft: &'a str,
-    pub prod_url_draft: &'a str,
+use crate::formatting;
+use crate::types::{AutoReplyAudience, AutoReplySchedule, CrmCustomerProfile, Jid, MessageId};
+use crate::ui::app::{BusinessSubTab, SidebarTab, WaGpuiApp};
+use crate::ui::canvas_fx;
+use crate::ui::settings_view::{
+    choice_chip, detail_card, info_row, input_wrap, primary_btn, subtle_btn, subtle_danger_btn,
+    toggle_switch_row,
+};
+use crate::ui::theme::{Palette, label_color};
+use crate::wa_bridge::WaCommand;
+use gpui::{
+    AnyElement, ClickEvent, Context, IntoElement, ObjectFit, SharedString, Styled, StyledImage,
+    Window, div, img, prelude::*, px, svg,
+};
+
+fn format_follower_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
 }
 
-pub fn view_calls_sidebar<'a>(
-    pal: Palette,
-    calls: &'a [CallLogEntry],
-    resolved_names: &HashMap<String, String>,
-    avatars: &'a HashMap<String, image::Handle>,
-    favorite_chats: &[(String, String)],
-    calls_search: &'a str,
-    selected_call_id: Option<&'a str>,
-    missed_only: bool,
-) -> Element<'a, UiMsg> {
-    let q_lower = calls_search.trim().to_lowercase();
-    let filter_row = row![
-        pill_toggle(pal, "All", !missed_only, UiMsg::SetCallsMissedFilter(false)),
-        pill_toggle(pal, "Missed", missed_only, UiMsg::SetCallsMissedFilter(true)),
-        horizontal_space(),
-        button(
-            container(icons::icon(icons::PHONE_PLUS, 16.0, pal.on_accent))
-                .center_x(Length::Fixed(30.0))
-                .center_y(Length::Fixed(30.0)),
-        )
-        .padding(0)
-        .style(move |_t, _s| button::Style {
-            background: Some(Background::Color(pal.accent)),
-            border: Border { radius: 15.0.into(), ..Default::default() },
-            ..Default::default()
-        })
-        .on_press(UiMsg::ClearSelectedCall),
-    ]
-    .align_y(Alignment::Center)
-    .spacing(6);
+// Calls and statuses use ordinary scrolling containers, not a list range.
+// Defer only the missing avatars whose boxes intersect the current clip.
+pub(crate) fn visible_avatar(app: &WaGpuiApp, jid: &str, size: f32, pal: Palette, cx: &Context<WaGpuiApp>) -> AnyElement {
+    let avatar = avatar_circle(app, jid, "", size, pal);
+    if app.lookup_avatar(jid).is_some() { return avatar; }
+    let jid = jid.to_owned();
+    let weak = cx.weak_entity();
+    div().size(px(size)).flex_shrink_0().on_children_prepainted(move |children, window, cx| {
+        if !children.iter().any(|b| b.intersects(&window.content_mask().bounds)) { return; }
+        let weak = weak.clone();
+        let jid = jid.clone();
+        window.defer(cx, move |_, cx| {
+            let _ = weak.update(cx, |app, cx| app.queue_visible_avatars([jid], cx));
+        });
+    }).child(avatar).into_any_element()
+}
 
-    let search_bar = container(
-        row![
-            icons::icon(icons::SEARCH, 14.0, pal.text_muted),
-            text_input("Search name, number or @username", calls_search)
-                .on_input(UiMsg::CallsSearchChanged)
-                .padding(7)
-                .size(13)
-                .style(move |_t, _s| text_input::Style {
-                    background: Background::Color(Color::TRANSPARENT),
-                    border: Border::default(),
-                    icon: pal.text_muted,
-                    placeholder: pal.text_muted,
-                    value: pal.text_primary,
-                    selection: pal.accent_dim,
-                }),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(6)
-        .padding([0, 10]),
-    )
-    .style(move |_| container::Style {
-        background: Some(Background::Color(pal.bg_chrome)),
-        border: Border {
-            color: pal.border_subtle,
-            width: 1.0,
-            radius: 20.0.into(),
-        },
-        ..Default::default()
-    });
+pub(crate) fn avatar_circle(app: &WaGpuiApp, jid: &str, _name: &str, size: f32, pal: Palette) -> AnyElement {
+    let blur_av = app.privacy_blur.enabled && app.privacy_blur.blur_profile_pics;
+    if blur_av {
+        if let Some(bh) = app.lookup_blurred_avatar(jid) {
+            return img(bh)
+                .w(px(size))
+                .h(px(size))
+                .flex_shrink_0()
+                .rounded_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element();
+        }
+        return canvas_fx::blurred_initial_avatar(pal.bg_hover, pal.text_secondary, size);
+    }
+    if let Some(h) = app.lookup_avatar(jid) {
+        img(h)
+            .w(px(size))
+            .h(px(size))
+            .flex_shrink_0()
+            .rounded_full()
+            .object_fit(ObjectFit::Cover)
+            .into_any_element()
+    } else {
+        crate::ui::app::person_avatar(jid, size, pal)
+    }
+}
 
-    let mut list = column![].spacing(4).padding([4, 10]);
+// ============================================================================
+// 1. CALLS — 2-Column Split-Pane (`render_calls_sidebar` + `render_calls_detail`)
+// ============================================================================
 
-    // Favourites section (matches web.whatsapp.com Calls sidebar)
-    list = list.push(
-        container(text("Favourites").size(12).color(pal.text_muted)).padding([8, 4]),
-    );
-    list = list.push(
-        button(
-            row![
-                container(icons::icon(icons::USER_PLUS, 17.0, pal.on_accent))
-                    .center_x(Length::Fixed(38.0))
-                    .center_y(Length::Fixed(38.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.accent)),
-                        border: Border { radius: 19.0.into(), ..Default::default() },
-                        ..Default::default()
+pub fn render_calls_view(app: &WaGpuiApp, pal: Palette, cx: &mut Context<WaGpuiApp>) -> AnyElement {
+    let view = div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .size_full()
+        .bg(pal.bg_app)
+        .child(render_calls_sidebar(app, pal, cx))
+        .child(render_calls_detail(app, pal, cx))
+        .into_any_element();
+    canvas_fx::fade_in_panel("calls_view_anim", view, 140, app.settings.reduced_motion)
+}
+
+fn render_calls_sidebar(app: &WaGpuiApp, pal: Palette, cx: &mut Context<WaGpuiApp>) -> AnyElement {
+    let q_lower = app
+        .calls_search_input
+        .read(cx)
+        .value()
+        .trim()
+        .to_lowercase();
+    let missed_only = app.calls_missed_only;
+
+    let filter_row = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .px(px(14.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(choice_chip(
+                    "calls_flt_all",
+                    "All",
+                    !missed_only,
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        this.calls_missed_only = false;
+                        cx.notify();
                     }),
-                text("Add favourite").size(14).color(pal.text_primary),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(12),
+                ))
+                .child(choice_chip(
+                    "calls_flt_missed",
+                    "Missed",
+                    missed_only,
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        this.calls_missed_only = true;
+                        cx.notify();
+                    }),
+                )),
         )
-        .width(Length::Fill)
-        .padding([7, 8])
-        .style(move |_t, s| list_row_btn(pal, false, s))
-        .on_press(UiMsg::SelectTab(crate::ui::app::SidebarTab::Chats)),
-    );
-    for (fav_jid, fav_name) in favorite_chats.iter().take(4) {
-        let av = call_avatar_circle(pal, avatars, fav_jid, fav_name, 38.0);
-        let is_g = fav_jid.ends_with("@g.us");
-        list = list.push(
-            button(
-                row![
-                    av,
-                    text(fav_name.clone()).size(14).shaping(text::Shaping::Advanced).color(pal.text_primary).width(Length::Fill),
-                    icons::icon(icons::CALLS, 15.0, pal.accent),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(10),
-            )
-            .width(Length::Fill)
-            .padding([7, 8])
-            .style(move |_t, s| list_row_btn(pal, false, s))
-            .on_press(UiMsg::StartVoiceCall(fav_jid.clone(), fav_name.clone(), is_g)),
+        .child(
+            div()
+                .id("calls_new_hub")
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded_full()
+                .bg(pal.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.selected_call_id = None;
+                    cx.notify();
+                }))
+                .child(
+                    svg()
+                        .path("icons/phone_plus.svg")
+                        .size(px(15.0))
+                        .text_color(pal.on_accent),
+                ),
         );
+
+    let search_bar = div().px(px(14.0)).child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .h(px(36.0))
+            .px(px(12.0))
+            .rounded(px(18.0))
+            .bg(pal.bg_chrome)
+            .border_1()
+            .border_color(pal.border_hairline)
+            .child(
+                svg()
+                    .path("icons/search.svg")
+                    .size(px(14.0))
+                    .text_color(pal.text_muted),
+            )
+            .child(div().flex_1().child(app.calls_search_input.clone())),
+    );
+
+    let mut list = div()
+        .id("calls_sidebar_scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .overflow_y_scroll()
+        .px(px(10.0))
+        .py(px(4.0))
+        .gap(px(4.0));
+
+    // Favourites
+    list = list.child(
+        div()
+            .px(px(6.0))
+            .pt(px(8.0))
+            .pb(px(4.0))
+            .text_size(px(12.0))
+            .text_color(pal.text_muted)
+            .child("Favourites"),
+    );
+    let fav_chats: Vec<(String, String)> = app
+        .chats
+        .iter()
+        .filter(|c| c.favorite)
+        .take(4)
+        .map(|c| (c.jid.as_str().to_string(), app.resolve_chat_title(c)))
+        .collect();
+    if fav_chats.is_empty() {
+        list = list.child(
+            div()
+                .id("calls_add_fav")
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(8.0))
+                .py(px(7.0))
+                .rounded(px(10.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(pal.bg_hover))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.active_tab = SidebarTab::Chats;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .w(px(38.0))
+                        .h(px(38.0))
+                        .rounded_full()
+                        .bg(pal.accent)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .path("icons/user_plus.svg")
+                                .size(px(17.0))
+                                .text_color(pal.on_accent),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .text_color(pal.text_primary)
+                        .child("Add favourite"),
+                ),
+        );
+    } else {
+        for (ix, (fjid, fname)) in fav_chats.into_iter().enumerate() {
+            let is_g = fjid.ends_with("@g.us");
+            let j_call = fjid.clone();
+            let n_call = fname.clone();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("calls_fav_{ix}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(px(8.0))
+                    .py(px(7.0))
+                    .rounded(px(10.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.bg_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_call(&j_call, &n_call, false, is_g, cx);
+                    }))
+                    .child(visible_avatar(app, &fjid, 38., pal, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(14.0))
+                            .text_color(pal.text_primary)
+                            .truncate()
+                            .child(fname),
+                    )
+                    .child(
+                        svg()
+                            .path("icons/calls.svg")
+                            .size(px(15.0))
+                            .text_color(pal.accent),
+                    ),
+            );
+        }
     }
 
-    list = list.push(
-        container(text("Recent").size(12).color(pal.text_muted)).padding([12, 4]),
+    // Recent grouped call rows
+    list = list.child(
+        div()
+            .px(px(6.0))
+            .pt(px(12.0))
+            .pb(px(4.0))
+            .text_size(px(12.0))
+            .text_color(pal.text_muted)
+            .child("Recent"),
     );
 
-    // Group consecutive/same-peer calls into a single recent row like WhatsApp Web (`Missed (2)`).
-    let filtered: Vec<&CallLogEntry> = calls
-        .iter()
-        .filter(|c| !missed_only || c.missed)
-        .filter(|c| {
-            if q_lower.is_empty() {
-                return true;
-            }
-            let resolved = resolved_names
-                .get(&c.peer_jid)
-                .map(String::as_str)
-                .unwrap_or(&c.peer_name);
-            resolved.to_lowercase().contains(&q_lower)
-                || c.peer_jid.to_lowercase().contains(&q_lower)
-        })
-        .collect();
-
-    struct CallGroup<'b> {
-        latest: &'b CallLogEntry,
+    struct CallGroup<'a> {
+        latest: &'a crate::types::CallLogEntry,
         display_name: String,
+        day_key: Option<(i16, i8, i8)>,
         count: usize,
         missed_count: usize,
     }
     let mut groups: Vec<CallGroup<'_>> = Vec::new();
-    for c in filtered {
-        let disp = resolved_names
-            .get(&c.peer_jid)
-            .cloned()
-            .unwrap_or_else(|| {
-                if c.peer_name.contains('@') || c.peer_name.chars().all(|ch| ch.is_ascii_digit()) {
-                    formatting::format_jid_human(&c.peer_jid)
-                } else {
-                    c.peer_name.clone()
-                }
-            });
-        if let Some(existing) = groups.iter_mut().find(|g| g.display_name == disp) {
-            existing.count += 1;
-            if c.missed {
-                existing.missed_count += 1;
+    for entry in &app.call_logs {
+        if missed_only && !entry.missed {
+            continue;
+        }
+        let disp = app.resolve_contact_label(&entry.peer_jid);
+        if !q_lower.is_empty()
+            && !disp.to_lowercase().contains(&q_lower)
+            && !entry.peer_jid.to_lowercase().contains(&q_lower)
+        {
+            continue;
+        }
+        let dk = formatting::local_day_key(entry.ts);
+        // Match Official WhatsApp: only collapse CONSECUTIVE calls with the same contact,
+        // same direction/missed/media kind, and same calendar day (never hide Missed under Outgoing!).
+        if let Some(last) = groups.last_mut()
+            && last.display_name == disp
+            && last.day_key == dk
+            && last.latest.from_me == entry.from_me
+            && last.latest.missed == entry.missed
+            && last.latest.is_video == entry.is_video
+        {
+            last.count += 1;
+            if entry.missed {
+                last.missed_count += 1;
             }
         } else {
             groups.push(CallGroup {
-                latest: c,
+                latest: entry,
                 display_name: disp,
+                day_key: dk,
                 count: 1,
-                missed_count: usize::from(c.missed),
+                missed_count: usize::from(entry.missed),
             });
         }
     }
 
     if groups.is_empty() {
-        list = list.push(
-            container(
-                column![
-                    text(if missed_only {
-                        "No missed calls"
-                    } else {
-                        "No synced call history yet"
-                    })
-                    .size(14)
-                    .color(pal.text_primary),
-                    text("Incoming, outgoing, and missed WhatsApp calls synced from your phone appear here.")
-                        .size(12)
-                        .color(pal.text_muted),
-                ]
-                .spacing(6),
-            )
-            .padding(16),
+        list = list.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(14.0))
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .text_color(pal.text_primary)
+                        .child(if missed_only {
+                            "No missed calls"
+                        } else {
+                            "No synced call history yet"
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(pal.text_muted)
+                        .child("Incoming, outgoing, and missed WhatsApp calls appear here."),
+                ),
         );
     } else {
-        for g in groups {
+        for (ix, g) in groups.into_iter().enumerate() {
             let c = g.latest;
-            let active = selected_call_id == Some(c.call_id.as_str());
-            let is_missed = c.missed;
-            let status_label = if is_missed {
+            let active = app.selected_call_id.as_deref() == Some(c.call_id.as_str());
+            let cid = c.call_id.clone();
+            let status_label = if c.missed {
                 if g.missed_count > 1 {
                     format!("Missed ({})", g.missed_count)
                 } else {
@@ -234,163 +372,168 @@ pub fn view_calls_sidebar<'a>(
                 } else {
                     "Outgoing".to_string()
                 }
+            } else if g.count > 1 {
+                format!("Incoming ({})", g.count)
             } else {
-                if g.count > 1 {
-                    format!("Incoming ({})", g.count)
-                } else {
-                    "Incoming".to_string()
-                }
+                "Incoming".to_string()
             };
-            let status_icon = if is_missed {
-                icons::CALL_MISSED
+            let status_icon = if c.missed {
+                "icons/call_missed.svg"
             } else if c.from_me {
-                icons::CALL_OUTGOING
+                "icons/call_outgoing.svg"
             } else {
-                icons::CALL_INCOMING
+                "icons/call_incoming.svg"
             };
-            let status_color = if is_missed { pal.danger } else { pal.text_muted };
-            let cid = c.call_id.clone();
-            let av = call_avatar_circle(pal, avatars, &c.peer_jid, &g.display_name, 40.0);
-            list = list.push(
-                button(
-                    row![
-                        av,
-                        column![
-                            row![
-                                text(g.display_name)
-                                    .size(14)
-                                    .shaping(text::Shaping::Advanced)
-                                    .color(pal.text_primary)
-                                    .width(Length::Fill),
-                                text(formatting::format_chat_list_time(c.ts))
-                                    .size(11)
-                                    .color(pal.text_muted),
-                            ]
-                            .align_y(Alignment::Center)
-                            .spacing(6),
-                            row![
-                                icons::icon(status_icon, 13.0, status_color),
-                                text(status_label)
-                                    .size(12)
-                                    .color(status_color),
-                            ]
-                            .align_y(Alignment::Center)
-                            .spacing(5),
-                        ]
-                        .spacing(3)
-                        .width(Length::Fill),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(12),
-                )
-                .width(Length::Fill)
-                .padding([9, 10])
-                .style(move |_t, s| list_row_btn(pal, active, s))
-                .on_press(UiMsg::SelectCall(cid)),
+            let status_col = if c.missed { pal.danger } else { pal.text_muted };
+
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("call_grp_{ix}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(10.0))
+                    .py(px(9.0))
+                    .rounded(px(10.0))
+                    .bg(if active { pal.bg_hover } else { pal.bg_list })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(if active { pal.bg_hover } else { pal.bg_chrome }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_call_id = Some(cid.clone());
+                        cx.notify();
+                    }))
+                    .child(visible_avatar(app, &c.peer_jid, 40., pal, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .overflow_hidden()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_size(px(14.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(if c.missed {
+                                                pal.danger
+                                            } else {
+                                                pal.text_primary
+                                            })
+                                            .truncate()
+                                            .child(g.display_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(pal.text_muted)
+                                            .child(formatting::format_chat_list_time(c.ts)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        svg()
+                                            .path(status_icon)
+                                            .size(px(13.0))
+                                            .text_color(status_col),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(status_col)
+                                            .child(status_label),
+                                    ),
+                            ),
+                    ),
             );
         }
     }
 
-    sidebar_shell(
-        pal,
-        "Calls",
-        column![search_bar, filter_row].spacing(8),
-        scrollable(list).height(Length::Fill),
-    )
+    div()
+        .flex()
+        .flex_col()
+        .w(px(app.settings.sidebar_width as f32))
+        .flex_shrink_0()
+        .h_full()
+        .bg(pal.bg_list)
+        .border_r_1()
+        .border_color(pal.border_hairline)
+        .gap(px(8.0))
+        .child(
+            div()
+                .px(px(16.0))
+                .pt(px(14.0))
+                .pb(px(4.0))
+                .text_size(px(22.0))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(pal.text_primary)
+                .child("Calls"),
+        )
+        .child(filter_row)
+        .child(search_bar)
+        .child(list)
+        .into_any_element()
 }
 
-fn call_avatar_circle<'a>(
-    pal: Palette,
-    avatars: &'a HashMap<String, image::Handle>,
-    peer_jid: &str,
-    display_name: &str,
-    size: f32,
-) -> Element<'a, UiMsg> {
-    let user = formatting::strip_jid_user(peer_jid);
-    let handle = avatars.get(peer_jid).or_else(|| avatars.get(user));
-    if let Some(h) = handle {
-        return image(h.clone())
-            .width(Length::Fixed(size))
-            .height(Length::Fixed(size))
-            .content_fit(ContentFit::Contain)
-            .into();
-    }
-    let initial = display_name
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .unwrap_or('#')
-        .to_ascii_uppercase()
-        .to_string();
-    container(text(initial).size((size * 0.40).round()).color(pal.accent))
-        .center_x(Length::Fixed(size))
-        .center_y(Length::Fixed(size))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(pal.accent_dim)),
-            border: Border {
-                radius: (size * 0.5).into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .into()
-}
+fn render_calls_detail(app: &WaGpuiApp, pal: Palette, cx: &mut Context<WaGpuiApp>) -> AnyElement {
+    if let Some(selected) = app
+        .selected_call_id
+        .as_deref()
+        .and_then(|id| app.call_logs.iter().find(|c| c.call_id == id))
+    {
+        let peer_jid = selected.peer_jid.clone();
+        let peer_name = app.resolve_contact_label(&peer_jid);
+        let is_grp = peer_jid.ends_with("@g.us");
+        let j_chat = Jid::new(peer_jid.clone());
+        let j_v = peer_jid.clone();
+        let n_v = peer_name.clone();
+        let j_a = peer_jid.clone();
+        let n_a = peer_name.clone();
 
-#[allow(clippy::too_many_arguments)]
-pub fn view_calls_detail<'a>(
-    pal: Palette,
-    calls: &'a [CallLogEntry],
-    resolved_names: &HashMap<String, String>,
-    avatars: &'a HashMap<String, image::Handle>,
-    selected_call_id: Option<&'a str>,
-    chats: &'a [ChatRow],
-    created_call_link: Option<&'a str>,
-    call_link_input: &'a str,
-) -> Element<'a, UiMsg> {
-    if let Some(c) = selected_call_id.and_then(|id| calls.iter().find(|x| x.call_id == id)) {
-        let jid = Jid::new(c.peer_jid.clone());
-        let call_name = resolved_names
-            .get(&c.peer_jid)
-            .cloned()
-            .unwrap_or_else(|| {
-                if c.peer_name.contains('@') || c.peer_name.chars().all(|ch| ch.is_ascii_digit()) {
-                    formatting::format_jid_human(&c.peer_jid)
-                } else {
-                    c.peer_name.clone()
-                }
-            });
-        let is_grp = c.peer_jid.ends_with("@g.us");
-        let av = call_avatar_circle(pal, avatars, &c.peer_jid, &call_name, 44.0);
-
-        // Collect all calls with this same contact (matched by resolved name or peer JID)
-        let peer_calls: Vec<&CallLogEntry> = calls
+        let peer_calls: Vec<&crate::types::CallLogEntry> = app
+            .call_logs
             .iter()
             .filter(|x| {
-                let x_name = resolved_names
-                    .get(&x.peer_jid)
-                    .map(String::as_str)
-                    .unwrap_or(&x.peer_name);
-                x.peer_jid == c.peer_jid || x_name == call_name
+                x.peer_jid == peer_jid || app.resolve_contact_label(&x.peer_jid) == peer_name
             })
             .collect();
 
-        let mut rows_col = column![].spacing(10);
+        let mut rows = div().flex().flex_col().gap(px(10.0));
         let mut last_day = String::new();
         for entry in peer_calls {
             let day = formatting::format_date_divider(entry.ts);
             if day != last_day {
-                rows_col = rows_col.push(
-                    container(text(day.clone()).size(12).color(pal.text_muted)).padding([6, 0]),
+                rows = rows.child(
+                    div()
+                        .pt(px(4.0))
+                        .text_size(px(12.0))
+                        .text_color(pal.text_muted)
+                        .child(day.clone()),
                 );
                 last_day = day;
             }
-            let icon_svg = if entry.missed {
-                icons::CALL_MISSED
+            let icon = if entry.missed {
+                "icons/call_missed.svg"
             } else if entry.from_me {
-                icons::CALL_OUTGOING
+                "icons/call_outgoing.svg"
             } else {
-                icons::CALL_INCOMING
+                "icons/call_incoming.svg"
             };
-            let icon_color = if entry.missed { pal.danger } else { pal.text_muted };
+            let icon_col = if entry.missed {
+                pal.danger
+            } else {
+                pal.text_muted
+            };
             let label = format!(
                 "{} {} call at {}",
                 if entry.missed {
@@ -406,3651 +549,4517 @@ pub fn view_calls_detail<'a>(
             let right_status = if entry.missed {
                 "Unanswered".to_string()
             } else if entry.duration_secs > 0 {
-                format!("{}m {:02}s", entry.duration_secs / 60, entry.duration_secs % 60)
+                format!(
+                    "{}m {:02}s",
+                    entry.duration_secs / 60,
+                    entry.duration_secs % 60
+                )
             } else if entry.from_me {
                 "No answer".to_string()
             } else {
                 "Answered".to_string()
             };
-            rows_col = rows_col.push(
-                row![
-                    icons::icon(icon_svg, 15.0, icon_color),
-                    text(label).size(13).color(pal.text_primary).width(Length::Fill),
-                    text(right_status).size(12).color(pal.text_muted),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(10),
+            rows = rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(svg().path(icon).size(px(15.0)).text_color(icon_col))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(pal.text_primary)
+                                    .child(label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(pal.text_muted)
+                            .child(right_status),
+                    ),
             );
         }
 
-        // Official web.whatsapp.com `Call info` layout: clean header + single rounded card
-        let top_header = container(
-            row![
-                text("Call info").size(16).color(pal.text_primary).width(Length::Fill),
-                button(icons::icon(icons::CLOSE, 18.0, pal.text_muted))
-                    .padding(6)
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::ClearSelectedCall),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([14, 24])
-        .style(move |_| container::Style {
-            background: Some(Background::Color(pal.bg_list)),
-            border: Border { color: pal.border_subtle, width: 1.0, radius: 0.0.into() },
-            ..Default::default()
-        });
-
-        let info_card = container(
-            column![
-                row![
-                    av,
-                    text(call_name.clone())
-                        .size(16)
-                        .font(iced::Font {
-                            weight: iced::font::Weight::Medium,
-                            ..iced::Font::DEFAULT
-                        })
-                        .shaping(text::Shaping::Advanced)
-                        .color(pal.text_primary)
-                        .width(Length::Fill),
-                    button(icons::icon(icons::CHATS, 18.0, pal.text_primary))
-                        .padding(8)
-                        .style(move |_t, s| subtle_btn(pal, s))
-                        .on_press(UiMsg::SelectChat(jid)),
-                    button(icons::icon(icons::VIDEO, 18.0, pal.text_primary))
-                        .padding(8)
-                        .style(move |_t, s| subtle_btn(pal, s))
-                        .on_press(UiMsg::CreateCallLink(true)),
-                    button(icons::icon(icons::CALLS, 18.0, pal.text_primary))
-                        .padding(8)
-                        .style(move |_t, s| subtle_btn(pal, s))
-                        .on_press(UiMsg::StartVoiceCall(c.peer_jid.clone(), call_name, is_grp)),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(12),
-                container(text(""))
-                    .width(Length::Fill)
-                    .height(Length::Fixed(1.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.border_subtle)),
-                        ..Default::default()
-                    }),
-                rows_col,
-            ]
-            .spacing(14),
-        )
-        .width(Length::Fill)
-        .padding(18)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(pal.bg_list)),
-            border: Border {
-                color: pal.border_subtle,
-                width: 1.0,
-                radius: 14.0.into(),
-            },
-            ..Default::default()
-        });
-
-        return container(
-            column![
-                top_header,
-                scrollable(container(info_card).padding(22)).height(Length::Fill),
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(pal.bg_app)),
-            ..Default::default()
-        })
-        .into();
+        return div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .h_full()
+            .bg(pal.bg_app)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(24.0))
+                    .py(px(14.0))
+                    .bg(pal.bg_chrome)
+                    .border_b_1()
+                    .border_color(pal.border_hairline)
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(pal.text_primary)
+                            .child("Call info"),
+                    )
+                    .child(icon_btn(
+                        "call_info_close",
+                        "icons/close.svg",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.selected_call_id = None;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .id("call_info_scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .p(px(24.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(720.0))
+                            .p(px(18.0))
+                            .rounded(px(14.0))
+                            .bg(pal.bg_list)
+                            .border_1()
+                            .border_color(pal.border_hairline)
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(12.0))
+                                            .child(avatar_circle(
+                                                app, &peer_jid, &peer_name, 44.0, pal,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(16.0))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(pal.text_primary)
+                                                    .child(peer_name.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(8.0))
+                                            .child(icon_btn(
+                                                "ci_chat",
+                                                "icons/chats.svg",
+                                                pal,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.active_tab = SidebarTab::Chats;
+                                                    this.select_chat(j_chat.clone(), window, cx);
+                                                }),
+                                            ))
+                                            .child(icon_btn(
+                                                "ci_vid",
+                                                "icons/video.svg",
+                                                pal,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.start_call(&j_v, &n_v, true, is_grp, cx);
+                                                }),
+                                            ))
+                                            .child(icon_btn(
+                                                "ci_aud",
+                                                "icons/calls.svg",
+                                                pal,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.start_call(&j_a, &n_a, false, is_grp, cx);
+                                                }),
+                                            )),
+                                    ),
+                            )
+                            .child(div().h(px(1.0)).w_full().bg(pal.border_hairline))
+                            .child(rows),
+                    ),
+            )
+            .into_any_element();
     }
 
-    // Rich Calls Hub so the pane is never empty: Create/Join Call Links + Quick Dial contacts
-    let mut link_col = column![
-        text("Generate a reusable end-to-end encrypted WhatsApp Call Link or join an existing room.")
-            .size(12)
-            .color(pal.text_muted),
-        row![
-            button(
-                row![
-                    icons::icon(icons::LINK_CHAIN, 14.0, pal.on_accent),
-                    text("Create Voice Link").size(12).color(pal.on_accent),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(6),
-            )
-            .padding([8, 14])
-            .style(move |_t, s| primary_btn(pal, s))
-            .on_press(UiMsg::CreateCallLink(false)),
-            button(
-                row![
-                    icons::icon(icons::VIDEO, 14.0, pal.text_primary),
-                    text("Create Video Link").size(12).color(pal.text_primary),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(6),
-            )
-            .padding([8, 14])
-            .style(move |_t, s| subtle_btn(pal, s))
-            .on_press(UiMsg::CreateCallLink(true)),
-        ]
-        .spacing(8),
-        row![
-            text_input("Paste call.whatsapp.com/... link or token to join", call_link_input)
-                .on_input(UiMsg::CallLinkInputChanged)
-                .on_submit(UiMsg::JoinCallLink(false))
-                .padding(8)
-                .width(Length::Fill)
-                .style(move |_t, s| input_style(pal, s)),
-            button(text("Preview").size(12).color(pal.text_primary))
-                .padding([8, 12])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::PreviewCallLink(false)),
-            button(text("Join Voice").size(12).color(pal.on_accent))
-                .padding([8, 14])
-                .style(move |_t, s| primary_btn(pal, s))
-                .on_press(UiMsg::JoinCallLink(false)),
-        ]
-        .spacing(8),
-    ]
-    .spacing(10);
+    // Calls Hub (Create / Join Call Links + Quick Dial)
+    let mut link_col = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(div().text_size(px(12.5)).text_color(pal.text_muted).child(
+            "Generate a reusable end-to-end encrypted WhatsApp Call Link or join an existing room.",
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(primary_btn(
+                    "btn_call_link_audio",
+                    "Create Voice Call Link",
+                    pal,
+                    cx.listener(|this, _, _, _| {
+                        this.send_cmd(WaCommand::CreateCallLink { video: false });
+                    }),
+                ))
+                .child(subtle_btn(
+                    "btn_call_link_video",
+                    "Create Video Call Link",
+                    pal,
+                    cx.listener(|this, _, _, _| {
+                        this.send_cmd(WaCommand::CreateCallLink { video: true });
+                    }),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(input_wrap(app.eco_input_a.clone(), pal))
+                .child(subtle_btn(
+                    "btn_prev_call_link",
+                    "Preview",
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        let tok = this.eco_input_a.read(cx).value().trim().to_string();
+                        if !tok.is_empty() {
+                            this.send_cmd(WaCommand::PreviewCallLink {
+                                token_or_url: tok,
+                                video: false,
+                            });
+                        }
+                    }),
+                ))
+                .child(primary_btn(
+                    "btn_join_call_voice",
+                    "Join Voice",
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        let tok = this.eco_input_a.read(cx).value().trim().to_string();
+                        if !tok.is_empty() {
+                            this.send_cmd(WaCommand::JoinCallLink {
+                                token_or_url: tok,
+                                video: false,
+                            });
+                        }
+                    }),
+                ))
+                .child(subtle_btn(
+                    "btn_join_call_video",
+                    "Join Video",
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        let tok = this.eco_input_a.read(cx).value().trim().to_string();
+                        if !tok.is_empty() {
+                            this.send_cmd(WaCommand::JoinCallLink {
+                                token_or_url: tok,
+                                video: true,
+                            });
+                        }
+                    }),
+                )),
+        );
 
-    if let Some(url) = created_call_link {
-        let copy_u = url.to_string();
-        link_col = link_col.push(
-            container(
-                row![
-                    text(url).size(12).color(pal.accent).width(Length::Fill),
-                    button(text("Copy link").size(11).color(pal.on_accent))
-                        .padding([5, 10])
-                        .style(move |_t, s| primary_btn(pal, s))
-                        .on_press(UiMsg::CopyText(copy_u)),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(8),
-            )
-            .padding([8, 10])
-            .style(move |_| inner_surface(pal)),
+    if let Some(prev) = &app.call_link_preview {
+        link_col = link_col.child(
+            div()
+                .text_size(px(12.5))
+                .text_color(pal.text_secondary)
+                .child(prev.clone()),
+        );
+    }
+    if let Some(link) = &app.last_call_link {
+        let link_copy = link.clone();
+        link_col = link_col.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(12.0))
+                .py(px(9.0))
+                .rounded(px(8.0))
+                .bg(pal.accent_dim)
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(pal.accent)
+                        .child(link.clone()),
+                )
+                .child(primary_btn(
+                    "btn_copy_clink",
+                    "Copy link",
+                    pal,
+                    cx.listener(move |this, _, _, cx| {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(link_copy.clone());
+                        }
+                        this.notice_banner = Some("Call link copied.".into());
+                        cx.notify();
+                    }),
+                )),
         );
     }
 
-    let mut dial_col = column![].spacing(6);
-    for ch in chats.iter().filter(|c| !c.archived).take(8) {
+    let mut dial_col = div().flex().flex_col().gap(px(6.0));
+    for (ix, ch) in app.chats.iter().filter(|c| !c.archived).take(8).enumerate() {
         let is_g = ch.jid.as_str().ends_with("@g.us");
         let jid_s = ch.jid.as_str().to_string();
-        let title = if ch.name.contains('@') {
-            formatting::format_jid_human(&jid_s)
-        } else {
-            ch.name.clone()
-        };
-        dial_col = dial_col.push(
-            container(
-                row![
-                    icons::icon(if is_g { icons::COMMUNITIES } else { icons::CONTACT }, 16.0, pal.accent),
-                    text(title.clone()).size(13).color(pal.text_primary).width(Length::Fill),
-                    button(
-                        row![
-                            icons::icon(icons::CALLS, 13.0, pal.on_accent),
-                            text("Call").size(11).color(pal.on_accent),
-                        ]
-                        .align_y(Alignment::Center)
-                        .spacing(5),
-                    )
-                    .padding([5, 11])
-                    .style(move |_t, s| primary_btn(pal, s))
-                    .on_press(UiMsg::StartVoiceCall(jid_s, title, is_g)),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(10),
-            )
-            .padding([8, 10])
-            .style(move |_| inner_surface(pal)),
+        let title = app.resolve_chat_title(ch);
+        let j_a = jid_s.clone();
+        let n_a = title.clone();
+        let j_v = jid_s.clone();
+        let n_v = title.clone();
+        dial_col = dial_col.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(pal.bg_card_inner)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(visible_avatar(app, &jid_s, 34., pal, cx))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .text_color(pal.text_primary)
+                                .child(title),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.0))
+                        .child(icon_btn(
+                            SharedString::from(format!("qd_a_{ix}")),
+                            "icons/calls.svg",
+                            pal,
+                            cx.listener(move |this, _, _, cx| {
+                                this.start_call(&j_a, &n_a, false, is_g, cx);
+                            }),
+                        ))
+                        .child(icon_btn(
+                            SharedString::from(format!("qd_v_{ix}")),
+                            "icons/video.svg",
+                            pal,
+                            cx.listener(move |this, _, _, cx| {
+                                this.start_call(&j_v, &n_v, true, is_g, cx);
+                            }),
+                        )),
+                ),
         );
     }
 
-    pane_shell(
+    detail_pane_shell(
+        "icons/calls.svg",
+        "Calls",
+        "Choose a recent call or share a call link.",
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(detail_card("Call Links", link_col, pal))
+            .when(app.chats.iter().any(|c| !c.archived), |d| {
+                d.child(detail_card("Quick dial", dial_col, pal))
+            }),
         pal,
-        icons::CALLS,
-        "WhatsApp Calls",
-        "Pure-Rust MLOW E2EE voice calling, call links, and quick dial",
-        column![
-            card(pal, "Call Links (Audio & Video)", link_col),
-            card(pal, "Quick Dial Recent Contacts", dial_col),
-        ]
-        .spacing(14),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn view_status_sidebar<'a>(
+// ============================================================================
+// 2. CHANNELS — 2-Column Split-Pane (`render_channels_sidebar` + `render_channel_detail`)
+// ============================================================================
+
+pub fn render_channels_view(
+    app: &WaGpuiApp,
     pal: Palette,
-    updates: &'a [StatusUpdateItem],
-    selected_status_id: Option<&'a str>,
-    avatars: &'a HashMap<String, image::Handle>,
-    media_handles: &'a HashMap<PathBuf, image::Handle>,
-    resolved_names: &HashMap<String, String>,
-    viewed_ids: &'a HashSet<String>,
-    own_avatar: Option<image::Handle>,
-) -> Element<'a, UiMsg> {
-    let my_av_inner: Element<'a, UiMsg> = if let Some(h) = own_avatar {
-        image(h)
-            .content_fit(ContentFit::Contain)
-            .width(Length::Fixed(42.0))
-            .height(Length::Fixed(42.0))
-            .into()
-    } else {
-        container(icons::icon(icons::STATUS, 18.0, pal.accent))
-            .center_x(Length::Fixed(42.0))
-            .center_y(Length::Fixed(42.0))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(pal.accent_dim)),
-                border: Border { radius: 21.0.into(), ..Default::default() },
-                ..Default::default()
-            })
-            .into()
-    };
-    let my_av_with_badge = stack![
-        my_av_inner,
-        container(
-            container(text("+").size(12).color(pal.on_accent))
-                .center_x(Length::Fixed(18.0))
-                .center_y(Length::Fixed(18.0))
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(pal.accent)),
-                    border: Border {
-                        color: pal.bg_list,
-                        width: 2.0,
-                        radius: 9.0.into(),
-                    },
-                    ..Default::default()
-                }),
-        )
-        .width(Length::Fixed(44.0))
-        .height(Length::Fixed(44.0))
-        .align_x(Alignment::End)
-        .align_y(Alignment::End),
-    ]
-    .width(Length::Fixed(44.0))
-    .height(Length::Fixed(44.0));
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let view = div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .size_full()
+        .bg(pal.bg_app)
+        .child(render_channels_sidebar(app, pal, cx))
+        .child(render_channel_detail(app, pal, cx))
+        .into_any_element();
+    canvas_fx::fade_in_panel("channels_view_anim", view, 140, app.settings.reduced_motion)
+}
 
-    let composer_btn = button(
-        row![
-            my_av_with_badge,
-            column![
-                text("My status").size(14).color(pal.text_primary),
-                text("Click to add status update").size(12).color(pal.text_muted),
-            ]
-            .spacing(2),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(12),
-    )
-    .width(Length::Fill)
-    .padding([10, 12])
-    .style(move |_t, s| list_row_btn(pal, selected_status_id.is_none(), s))
-    .on_press(UiMsg::SelectStatusItem(None));
+fn render_channels_sidebar(
+    app: &WaGpuiApp,
+    pal: Palette,
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let top_actions = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .px(px(12.0))
+        .child(input_wrap(app.eco_input_a.clone(), pal))
+        .child(input_wrap(app.eco_input_b.clone(), pal))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(primary_btn(
+                    "ch_join_inv",
+                    "Follow Link",
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        let invite_code = this.eco_input_a.read(cx).value().trim().to_string();
+                        if !invite_code.is_empty() {
+                            this.send_cmd(WaCommand::JoinChannelByInvite { invite_code });
+                        }
+                    }),
+                ))
+                .child(subtle_btn(
+                    "ch_create_new",
+                    "+ Create",
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        let name = this.eco_input_a.read(cx).value().trim().to_string();
+                        let desc = this.eco_input_b.read(cx).value().trim().to_string();
+                        if !name.is_empty() {
+                            this.send_cmd(WaCommand::CreateChannel {
+                                name,
+                                description: (!desc.is_empty()).then_some(desc),
+                            });
+                        }
+                    }),
+                ))
+                .child(subtle_btn(
+                    "ch_explore",
+                    "Explore",
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        let query = this.eco_input_a.read(cx).value().trim().to_string();
+                        this.send_cmd(WaCommand::BrowseChannelsDirectory { query });
+                    }),
+                ))
+                .child(subtle_btn(
+                    "ch_cats",
+                    "Categories",
+                    pal,
+                    cx.listener(|this, _, _, _| {
+                        this.send_cmd(WaCommand::FetchChannelCategories);
+                    }),
+                )),
+        );
 
-    let mut list = column![composer_btn].spacing(4).padding([4, 10]);
+    let mut list = div()
+        .id("channels_sidebar_scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .overflow_y_scroll()
+        .px(px(10.0))
+        .py(px(6.0))
+        .gap(px(4.0));
 
-    if updates.is_empty() {
-        list = list.push(
-            container(
-                text("No contact status updates received yet during this session.")
-                    .size(12)
-                    .color(pal.text_muted),
-            )
-            .padding([12, 12]),
+    if let Some(err) = &app.channels_error {
+        list = list.child(
+            div()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(pal.bg_card_inner)
+                .text_size(px(12.0))
+                .text_color(pal.danger)
+                .child(err.clone()),
+        );
+    }
+
+    if !app.directory_channels.is_empty() {
+        list = list.child(
+            div()
+                .px(px(6.0))
+                .py(px(4.0))
+                .text_size(px(11.5))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(pal.accent)
+                .child(format!("Discover ({})", app.directory_channels.len())),
+        );
+        for (ix, dc) in app.directory_channels.iter().take(10).enumerate() {
+            let jid_f = dc.jid.clone();
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(pal.bg_card_inner)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(pal.text_primary)
+                                    .truncate()
+                                    .child(dc.name.clone()),
+                            )
+                            .child(div().text_size(px(11.0)).text_color(pal.text_muted).child(
+                                format!("{} followers", format_follower_count(dc.subscribers)),
+                            )),
+                    )
+                    .child(primary_btn(
+                        SharedString::from(format!("dir_fol_{ix}")),
+                        "Follow",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::FollowChannel { jid: jid_f.clone() });
+                        }),
+                    )),
+            );
+        }
+        list = list.child(
+            div()
+                .px(px(6.0))
+                .pt(px(8.0))
+                .text_size(px(11.5))
+                .text_color(pal.text_muted)
+                .child("Followed channels"),
+        );
+    }
+
+    if app.channels.is_empty() {
+        list = list.child(
+            div()
+                .p(px(14.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .text_color(pal.text_primary)
+                        .child("No followed channels yet"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(pal.text_muted)
+                        .child("Click Refresh, Explore, or paste an invite code above."),
+                ),
         );
     } else {
-        // Group statuses by contact (1 row per sender with N segmented ring arcs, matching WhatsApp Web).
-        let mut grouped_order: Vec<String> = Vec::new();
-        let mut grouped: HashMap<String, Vec<&'a StatusUpdateItem>> = HashMap::new();
-        for st in updates {
-            let key = formatting::strip_jid_user(&st.sender_jid).to_string();
-            if !grouped.contains_key(&key) {
-                grouped_order.push(key.clone());
-            }
-            grouped.entry(key).or_default().push(st);
+        let query = app.channel_search.read(cx).value().trim().to_lowercase();
+        for (ix, ch) in app
+            .channels
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| query.is_empty() || c.name.to_lowercase().contains(&query))
+        {
+            let active = app.selected_channel_jid.as_deref() == Some(ch.jid.as_str());
+            let jid_open = ch.jid.clone();
+            let sub = if !ch.last_preview.trim().is_empty() {
+                formatting::strip_mention_markers(&ch.last_preview).replace('\n', " ")
+            } else if ch.subscribers > 0 {
+                format!("{} followers", format_follower_count(ch.subscribers))
+            } else if !ch.description.trim().is_empty() {
+                ch.description.trim().replace('\n', " ")
+            } else {
+                "WhatsApp Channel".to_string()
+            };
+            let ch_time = if ch.last_ts > 0 {
+                formatting::format_chat_list_time(ch.last_ts)
+            } else {
+                String::new()
+            };
+            let ch_unread = ch.unread_count;
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("ch_row_{ix}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .py(px(9.0))
+                    .rounded(px(10.0))
+                    .bg(if active { pal.bg_hover } else { pal.bg_list })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(if active { pal.bg_hover } else { pal.bg_chrome }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.fetch_posts(jid_open.clone(), None, cx);
+                        this.send_cmd(WaCommand::SubscribeChannelLive {
+                            jid: jid_open.clone(),
+                        });
+                        cx.notify();
+                    }))
+                    .child(avatar_circle(app, &ch.jid, &ch.name, 42.0, pal))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(14.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(pal.text_primary)
+                                            .truncate()
+                                            .child(ch.name.clone()),
+                                    )
+                                    .when(ch.verified, |d| {
+                                        d.child(
+                                            svg()
+                                                .path("icons/verified.svg")
+                                                .size(px(14.0))
+                                                .text_color(pal.accent),
+                                        )
+                                    })
+                                    .when(!ch_time.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(11.0))
+                                                .text_color(if ch_unread > 0 {
+                                                    pal.accent
+                                                } else {
+                                                    pal.text_muted
+                                                })
+                                                .child(ch_time),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(12.0))
+                                            .text_color(pal.text_muted)
+                                            .truncate()
+                                            .child(
+                                                if app.privacy_blur.enabled
+                                                    && app.privacy_blur.blur_previews
+                                                {
+                                                    "Update".into()
+                                                } else {
+                                                    sub
+                                                },
+                                            ),
+                                    )
+                                    .when(ch.muted, |d| {
+                                        d.child(
+                                            svg()
+                                                .path("icons/mute.svg")
+                                                .size(px(12.0))
+                                                .text_color(pal.text_muted),
+                                        )
+                                    })
+                                    .when(ch_unread > 0, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .min_w(px(19.0))
+                                                .h(px(19.0))
+                                                .px(px(5.0))
+                                                .rounded_full()
+                                                .bg(pal.accent)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(10.5))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(pal.on_accent)
+                                                .child(ch_unread.to_string()),
+                                        )
+                                    }),
+                            ),
+                    ),
+            );
         }
-        let mut recent_groups: Vec<Vec<&'a StatusUpdateItem>> = Vec::new();
-        let mut viewed_groups: Vec<Vec<&'a StatusUpdateItem>> = Vec::new();
-        for key in grouped_order {
-            if let Some(items) = grouped.remove(&key) {
-                let has_unseen = items.iter().any(|st| !viewed_ids.contains(&st.id));
-                if has_unseen {
-                    recent_groups.push(items);
-                } else {
-                    viewed_groups.push(items);
-                }
-            }
-        }
+    }
 
-        let render_status_group = |items: &[&'a StatusUpdateItem]| -> Element<'a, UiMsg> {
-            let latest = items[0];
-            let target_st = items
-                .iter()
-                .copied()
-                .find(|st| !viewed_ids.contains(&st.id))
-                .unwrap_or(latest);
-            let active = selected_status_id
-                .is_some_and(|sel| items.iter().any(|st| st.id == sel));
-            let sid = target_st.id.clone();
-            let seg_total = items.len();
-            let seg_unseen = items.iter().filter(|st| !viewed_ids.contains(&st.id)).count();
-            let st = latest;
-            let display_name = resolved_names
-                .get(&st.sender_jid)
-                .cloned()
-                .unwrap_or_else(|| {
-                    if st.sender_name.contains('@') {
-                        formatting::format_jid_human(&st.sender_jid)
+    div()
+        .flex()
+        .flex_col()
+        .w(px(app.settings.sidebar_width as f32))
+        .flex_shrink_0()
+        .h_full()
+        .bg(pal.bg_list)
+        .border_r_1()
+        .border_color(pal.border_hairline)
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(16.0))
+                .pt(px(14.0))
+                .pb(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(22.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(pal.text_primary)
+                        .child("Channels"),
+                )
+                .child(subtle_btn(
+                    "ch_refresh",
+                    "Refresh",
+                    pal,
+                    cx.listener(|this, _, _, _| {
+                        this.send_cmd(WaCommand::FetchChannels);
+                    }),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .px(px(12.))
+                .gap(px(6.))
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(input_wrap(app.channel_search.clone(), pal)),
+                )
+                .child(subtle_btn(
+                    "channel_tools",
+                    if app.channel_tools {
+                        "Close"
                     } else {
-                        st.sender_name.clone()
+                        "Explore / Create"
+                    },
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        this.channel_tools = !this.channel_tools;
+                        cx.notify();
+                    }),
+                )),
+        )
+        .when(app.channel_tools, |d| d.child(top_actions))
+        .child(list)
+        .into_any_element()
+}
+
+fn render_channel_detail(app: &WaGpuiApp, pal: Palette, cx: &mut Context<WaGpuiApp>) -> AnyElement {
+    let Some(sel_jid) = app.selected_channel_jid.clone() else {
+        let mut cat_col = div().flex().flex_col().gap(px(12.0));
+        if app.channel_categories.is_empty() {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .h_full()
+                .bg(pal.bg_app)
+                .items_center()
+                .justify_center()
+                .gap(px(14.0))
+                .p(px(28.0))
+                .child(
+                    div()
+                        .w(px(78.0))
+                        .h(px(78.0))
+                        .rounded_full()
+                        .bg(pal.accent_dim)
+                        .border_1()
+                        .border_color(pal.border_hairline)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(svg().path("icons/channels.svg").size(px(36.0)).text_color(pal.accent)),
+                )
+                .child(
+                    div()
+                        .text_size(px(24.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(pal.text_primary)
+                        .child("Discover channels"),
+                )
+                .child(
+                    div()
+                        .max_w(px(420.0))
+                        .text_size(px(13.0))
+                        .text_color(pal.text_muted)
+                        .child("Entertainment, sports, news, lifestyle, people and more. Follow the channels that interest you."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(10.0))
+                        .pt(px(4.0))
+                        .child(primary_btn(
+                            "ch_empty_explore",
+                            "Explore channels",
+                            pal,
+                            cx.listener(|this, _, _, _| {
+                                this.send_cmd(WaCommand::FetchChannelCategories);
+                                this.send_cmd(WaCommand::BrowseChannelsDirectory { query: String::new() });
+                            }),
+                        ))
+                        .child(subtle_btn(
+                            "ch_empty_refresh",
+                            "Refresh subscribed",
+                            pal,
+                            cx.listener(|this, _, _, _| {
+                                this.send_cmd(WaCommand::FetchChannels);
+                            }),
+                        )),
+                )
+                .into_any_element();
+        } else {
+            for (cix, cat) in app.channel_categories.iter().enumerate() {
+                let mut crow = div().flex().flex_col().gap(px(6.0));
+                for (ix, dc) in cat.channels.iter().take(6).enumerate() {
+                    let jid_f = dc.jid.clone();
+                    crow = crow.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(8.0))
+                            .bg(pal.bg_card_inner)
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(pal.text_primary)
+                                    .child(format!(
+                                        "{} · {} followers",
+                                        dc.name,
+                                        format_follower_count(dc.subscribers)
+                                    )),
+                            )
+                            .child(primary_btn(
+                                SharedString::from(format!("cat_fol_{cix}_{ix}")),
+                                "Follow",
+                                pal,
+                                cx.listener(move |this, _, _, _| {
+                                    this.send_cmd(WaCommand::FollowChannel { jid: jid_f.clone() });
+                                }),
+                            )),
+                    );
+                }
+                cat_col = cat_col.child(detail_card(&cat.category, crow, pal));
+            }
+        }
+        return detail_pane_shell(
+            "icons/channels.svg",
+            "Channels",
+            "Select a channel on the left or explore public categories",
+            cat_col,
+            pal,
+        );
+    };
+
+    let ch_opt = app.channels.iter().find(|c| c.jid == sel_jid);
+    let ch_name = ch_opt
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| sel_jid.clone());
+    let ch_muted = ch_opt.is_some_and(|c| c.muted);
+    let is_admin = ch_opt.is_some_and(|c| c.is_admin);
+    let ch_subs = ch_opt.map(|c| c.subscribers).unwrap_or(0);
+
+    let j_mute = sel_jid.clone();
+    let j_leave = sel_jid.clone();
+    let j_sim = sel_jid.clone();
+    let j_enf = sel_jid.clone();
+    let j_post = sel_jid.clone();
+    let j_img = sel_jid.clone();
+    let j_poll = sel_jid.clone();
+    let j_upd = sel_jid.clone();
+    let j_pic = sel_jid.clone();
+    let j_rmpic = sel_jid.clone();
+    let j_fol = sel_jid.clone();
+    let j_adm = sel_jid.clone();
+    let j_ins = sel_jid.clone();
+    let j_add = sel_jid.clone();
+    let j_amute = sel_jid.clone();
+    let j_inv = sel_jid.clone();
+    let j_acc = sel_jid.clone();
+    let j_pend = sel_jid.clone();
+    let j_rev = sel_jid.clone();
+    let j_prof = sel_jid.clone();
+    let j_own = sel_jid.clone();
+    let j_dem = sel_jid.clone();
+    let j_del = sel_jid.clone();
+
+    let header_actions = div()
+        .flex()
+        .flex_wrap()
+        .gap(px(6.0))
+        .child(subtle_btn(
+            "ch_det_mute",
+            if ch_muted { "Unmute" } else { "Mute" },
+            pal,
+            cx.listener(move |this, _, _, _| {
+                this.send_cmd(WaCommand::ToggleMuteChannel {
+                    jid: j_mute.clone(),
+                    muted: !ch_muted,
+                });
+            }),
+        ))
+        .child(subtle_btn(
+            "ch_det_sim",
+            "Similar",
+            pal,
+            cx.listener(move |this, _, _, _| {
+                this.send_cmd(WaCommand::FetchSimilarChannels { jid: j_sim.clone() });
+            }),
+        ))
+        .when(is_admin, |d| {
+            d.child(subtle_btn(
+                "ch_det_enf",
+                "Enforcements",
+                pal,
+                cx.listener(move |this, _, _, _| {
+                    this.send_cmd(WaCommand::FetchChannelEnforcements { jid: j_enf.clone() });
+                }),
+            ))
+        })
+        .child(subtle_danger_btn(
+            "ch_det_leave",
+            "Unfollow",
+            pal,
+            cx.listener(move |this, _, _, _| {
+                this.send_cmd(WaCommand::LeaveChannel {
+                    jid: j_leave.clone(),
+                });
+            }),
+        ));
+
+    let mut posts_col = div().flex().flex_col().gap(px(8.0));
+    if let Some(err) = &app.channel_posts_error {
+        posts_col = posts_col.child(
+            div()
+                .text_size(px(12.0))
+                .text_color(pal.danger)
+                .child(err.clone()),
+        );
+    }
+    if app.active_channel_posts.is_empty() && !app.channel_loading {
+        posts_col = posts_col.child(
+            div()
+                .text_size(px(12.5))
+                .text_color(pal.text_muted)
+                .child("No posts loaded yet for this channel."),
+        );
+    } else {
+        for (pix, post) in app.active_channel_posts.iter().enumerate() {
+            if pix == 0
+                || formatting::local_day_key(app.active_channel_posts[pix - 1].ts)
+                    != formatting::local_day_key(post.ts)
+            {
+                posts_col = posts_col.child(
+                    div().flex().justify_center().py(px(6.)).child(
+                        div()
+                            .px(px(11.))
+                            .py(px(5.))
+                            .rounded(px(7.))
+                            .bg(pal.bg_date_pill)
+                            .text_size(px(12.))
+                            .text_color(pal.text_secondary)
+                            .child(formatting::format_date_divider(post.ts)),
+                    ),
+                );
+            }
+            let post_key = format!("channel_{}_{}", sel_jid, post.message_id);
+            let collapsed =
+                post.body.chars().count() > 680 && !app.expanded_messages.contains(&post_key);
+            let body = if collapsed {
+                post.body.chars().take(680).collect()
+            } else {
+                post.body.clone()
+            };
+            let text = if app.privacy_blur.enabled && app.privacy_blur.blur_messages {
+                canvas_fx::gaussian_blurred_text(
+                    &body,
+                    pal.text_primary,
+                    14.,
+                    app.privacy_blur.strength.sigma_px(),
+                    320.,
+                    3,
+                )
+            } else {
+                crate::ui::message_view::render_formatted_spans(app, &post_key, &body, pal, cx)
+            };
+            let open = post.local_path.clone();
+            let open_id = MessageId::new(post.message_id.clone());
+            let sid = post.server_id;
+            let pj_rx = sel_jid.clone();
+            let pj_dl = sel_jid.clone();
+            let pj_ed = sel_jid.clone();
+            let pj_pin = sel_jid.clone();
+            let pj_ai = sel_jid.clone();
+            let pj_paid = sel_jid.clone();
+            let pj_pv = sel_jid.clone();
+            let pj_rs = sel_jid.clone();
+            let pj_rm = sel_jid.clone();
+            let mid_ed = post.message_id.clone();
+            let mid_rm = post.message_id.clone();
+            let picture = post
+                .local_path
+                .iter()
+                .chain(post.thumb_path.iter())
+                .find_map(|path| {
+                    if app.privacy_blur.enabled && app.privacy_blur.blur_media {
+                        app.lookup_blurred_media(path)
+                    } else {
+                        app.media_images.get(path).cloned()
                     }
                 });
-            let thumb_handle = st
-                .media
-                .as_ref()
-                .and_then(|m| m.preview_path())
-                .and_then(|p| media_handles.get(p))
-                .cloned()
-                .or_else(|| avatars.get(&st.sender_jid).cloned())
-                .or_else(|| avatars.get(formatting::strip_jid_user(&st.sender_jid)).cloned());
-            let inner_circle: Element<'a, UiMsg> = if let Some(h) = thumb_handle {
-                container(
-                    image(h)
-                        .content_fit(ContentFit::Cover)
-                        .width(Length::Fixed(36.0))
-                        .height(Length::Fixed(36.0)),
-                )
-                .width(Length::Fixed(36.0))
-                .height(Length::Fixed(36.0))
-                .clip(true)
-                .style(|_| container::Style {
-                    border: Border { radius: 18.0.into(), ..Default::default() },
-                    ..Default::default()
-                })
-                .into()
-            } else {
-                let init = display_name
-                    .chars()
-                    .find(|c| c.is_alphanumeric())
-                    .unwrap_or('S')
-                    .to_ascii_uppercase()
-                    .to_string();
-                container(text(init).size(14).color(pal.accent))
-                    .center_x(Length::Fixed(36.0))
-                    .center_y(Length::Fixed(36.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.accent_dim)),
-                        border: Border { radius: 18.0.into(), ..Default::default() },
-                        ..Default::default()
-                    })
-                    .into()
-            };
-            button(
-                row![
-                    stack![
-                        canvas_fx::status_ring_arcs(
-                            seg_total,
-                            seg_unseen,
-                            pal.accent,
-                            pal.text_muted,
-                            46.0,
-                        ),
-                        container(inner_circle)
-                            .center_x(Length::Fixed(46.0))
-                            .center_y(Length::Fixed(46.0)),
-                    ]
-                    .width(Length::Fixed(46.0))
-                    .height(Length::Fixed(46.0)),
-                    column![
-                        text(display_name)
-                            .size(14)
-                            .font(iced::Font {
-                                weight: iced::font::Weight::Medium,
-                                ..iced::Font::DEFAULT
-                            })
-                            .shaping(text::Shaping::Advanced)
-                            .color(pal.text_primary),
-                        text(formatting::format_chat_list_time(st.ts))
-                            .size(12)
-                            .color(pal.text_muted),
-                    ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(12),
-            )
-            .width(Length::Fill)
-            .padding([8, 10])
-            .style(move |_t, s| list_row_btn(pal, active, s))
-            .on_press(UiMsg::SelectStatusItem(Some(sid)))
-            .into()
-        };
-
-        if !recent_groups.is_empty() {
-            list = list.push(
-                container(text("Recent").size(12).color(pal.text_muted)).padding([10, 12]),
-            );
-            for grp in &recent_groups {
-                list = list.push(render_status_group(grp));
-            }
-        }
-        if !viewed_groups.is_empty() {
-            list = list.push(
-                container(text("Viewed").size(12).color(pal.text_muted)).padding([14, 12]),
-            );
-            for grp in &viewed_groups {
-                list = list.push(render_status_group(grp));
-            }
-        }
-    }
-
-    sidebar_shell_with_action(
-        pal,
-        "Status",
-        row![
-            button(icons::icon(icons::PLUS_CIRCLE, 19.0, pal.text_primary))
-                .padding(6)
-                .style(move |_t, s| list_row_btn(pal, false, s))
-                .on_press(UiMsg::SelectStatusItem(None)),
-        ]
-        .spacing(4),
-        row![],
-        scrollable(list).height(Length::Fill),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn view_status_detail<'a>(
-    pal: Palette,
-    updates: &'a [StatusUpdateItem],
-    selected_status_id: Option<&'a str>,
-    resolved_sender_name: String,
-    is_own_status: bool,
-    draft: &'a str,
-    status_reply_draft: &'a str,
-    selected_bg_argb: u32,
-    selected_audience: StatusAudience,
-    selected_font: StatusFont,
-    pending_media: Option<&'a (PathBuf, bool, Option<image::Handle>)>,
-    media_handles: &'a HashMap<PathBuf, image::Handle>,
-    status_video_frame: Option<&'a image::Handle>,
-    status_video_playing: bool,
-    status_video_muted: bool,
-    status_viewers: Vec<(String, i64)>,
-) -> Element<'a, UiMsg> {
-    if let Some((_idx, st)) = selected_status_id
-        .and_then(|id| updates.iter().enumerate().find(|(_, u)| u.id == id))
-    {
-        let display_sender = if !resolved_sender_name.trim().is_empty() {
-            resolved_sender_name
-        } else if st.sender_name.contains('@') {
-            formatting::format_jid_human(&st.sender_jid)
-        } else {
-            st.sender_name.clone()
-        };
-        // Show progress segments for this contact's statuses only.
-        let sender_user = formatting::strip_jid_user(&st.sender_jid);
-        let sender_items: Vec<&StatusUpdateItem> = updates
-            .iter()
-            .filter(|u| formatting::strip_jid_user(&u.sender_jid) == sender_user)
-            .collect();
-        let sender_idx = sender_items
-            .iter()
-            .position(|u| u.id == st.id)
-            .unwrap_or(0);
-        let mut progress_bars = row![].spacing(4).width(Length::Fill);
-        for i in 0..sender_items.len().max(1).min(12) {
-            let bar_color = if i <= sender_idx { pal.accent } else { pal.border_subtle };
-            progress_bars = progress_bars.push(
-                container(text(""))
-                    .width(Length::Fill)
-                    .height(Length::Fixed(3.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(bar_color)),
-                        border: Border {
-                            radius: 2.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
+            let mut vote_buttons = div().flex().flex_wrap().gap(px(6.0));
+            for (index, option) in post.poll_options.iter().enumerate() {
+                let name = option.clone();
+                let jid = sel_jid.clone();
+                vote_buttons = vote_buttons.child(subtle_btn(
+                    SharedString::from(format!("cp_vote_{pix}_{index}")),
+                    option,
+                    pal,
+                    cx.listener(move |this, _, _, _| {
+                        this.send_cmd(WaCommand::VoteChannelPoll {
+                            jid: jid.clone(),
+                            server_id: sid,
+                            option_names: vec![name.clone()],
+                        });
                     }),
-            );
-        }
-        let mut top_actions = row![
-            column![
-                text(display_sender)
-                    .size(18)
-                    .shaping(text::Shaping::Advanced)
-                    .color(pal.text_primary),
-                text(format!(
-                    "{} at {}",
-                    formatting::format_date_divider(st.ts),
-                    formatting::format_local_time(st.ts)
-                ))
-                .size(12)
-                .color(pal.text_muted),
-            ]
-            .spacing(2),
-            horizontal_space(),
-            button(icons::icon(icons::CHEVRON_LEFT, 16.0, pal.text_primary))
-                .padding([6, 8])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::StepStatus(-1)),
-            button(icons::icon(icons::CHEVRON_RIGHT, 16.0, pal.text_primary))
-                .padding([6, 8])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::StepStatus(1)),
-            button(text("Story viewer").size(12).color(pal.on_accent))
-                .padding([6, 12])
-                .style(move |_t, s| primary_btn(pal, s))
-                .on_press(UiMsg::OpenStoryViewer),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(6);
-        if is_own_status {
-            top_actions = top_actions.push(
-                button(text("Delete").size(12).color(pal.danger))
-                    .padding([6, 10])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::RevokeStatusItem(st.id.clone())),
-            );
-        } else {
-            top_actions = top_actions.push(
-                button(text("Mute user").size(12).color(pal.text_muted))
-                    .padding([6, 10])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::MuteUserStatus(st.sender_jid.clone(), true)),
-            );
-        }
-        top_actions = top_actions.push(
-            button(text("Post my status").size(12).color(pal.accent))
-                .padding([6, 12])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::SelectStatusItem(None)),
-        );
-        let mut viewer = column![progress_bars, top_actions].spacing(16);
+                ));
+            }
 
-        if let Some(att) = &st.media {
-            let is_video = att.kind == MediaKind::Video;
-            let display_handle = if is_video {
-                status_video_frame
-                    .cloned()
-                    .or_else(|| att.preview_path().and_then(|p| media_handles.get(p)).cloned())
-            } else {
-                att.preview_path().and_then(|p| media_handles.get(p)).cloned()
-            };
-            if let Some(h) = display_handle {
-                viewer = viewer.push(
-                    container(
-                        image(h)
-                            .content_fit(ContentFit::Contain)
-                            .width(Length::Fill)
-                            .height(Length::Fixed(420.0)),
+            let rx_summary: String = post
+                .reactions
+                .iter()
+                .take(6)
+                .map(|(em, cnt)| format!("{em} {cnt}"))
+                .collect::<Vec<_>>()
+                .join("  ");
+
+            posts_col = posts_col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(pal.bg_incoming)
+                    .max_w(px(560.))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_size(px(11.0))
+                            .text_color(pal.text_muted)
+                            .child(post.media_label.clone().unwrap_or_default())
+                            .child(formatting::format_local_time(post.ts)),
                     )
-                    .width(Length::Fill)
-                    .style(move |_| inner_surface(pal)),
-                );
-            }
-            if is_video && status_video_frame.is_some() {
-                viewer = viewer.push(
-                    row![
-                        button(
-                            text(if status_video_playing { "Pause" } else { "Play" })
-                                .size(12)
-                                .color(pal.on_accent),
+                    .when_some(picture, |d, image| {
+                        d.child(
+                            img(image)
+                                .w_full()
+                                .h(px(240.0))
+                                .object_fit(ObjectFit::Contain),
                         )
-                        .padding([6, 14])
-                        .style(move |_t, s| primary_btn(pal, s))
-                        .on_press(UiMsg::ToggleActiveVideoPlay),
-                        button(
-                            text(if status_video_muted { "Unmute" } else { "Mute" })
-                                .size(12)
-                                .color(pal.text_primary),
+                    })
+                    .when(!body.trim().is_empty(), |d| d.child(text))
+                    .when(collapsed, |d| {
+                        d.child(subtle_btn(
+                            SharedString::from(format!("expand_{pix}")),
+                            "Read more",
+                            pal,
+                            cx.listener(move |this, _, _, cx| {
+                                this.expanded_messages.insert(post_key.clone());
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .when_some(open, |d, path| {
+                        d.child(subtle_btn(
+                            SharedString::from(format!("open_{pix}")),
+                            "Open media",
+                            pal,
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_lightbox(path.clone(), open_id.clone(), cx);
+                            }),
+                        ))
+                    })
+                    .when(!post.poll_options.is_empty(), |d| d.child(vote_buttons))
+                    .when(!rx_summary.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(pal.accent)
+                                .child(rx_summary),
                         )
-                        .padding([6, 12])
-                        .style(move |_t, s| subtle_btn(pal, s))
-                        .on_press(UiMsg::ToggleVideoMute),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(8),
-                );
-            }
-            if let Some(lp) = &att.local_path {
-                let fname = att
-                    .file_name
-                    .clone()
-                    .unwrap_or_else(|| format!("status_{}.bin", att.kind.as_str()));
-                viewer = viewer.push(
-                    row![
-                        button(
-                            row![
-                                icons::icon(icons::EXTERNAL_OPEN, 14.0, pal.accent),
-                                text("Open in OS").size(12).color(pal.accent),
-                            ]
-                            .align_y(Alignment::Center)
-                            .spacing(6),
-                        )
-                        .padding([7, 12])
-                        .style(move |_t, s| subtle_btn(pal, s))
-                        .on_press(UiMsg::OpenMediaFile(lp.clone())),
-                        button(
-                            row![
-                                icons::icon(icons::DOWNLOAD, 14.0, pal.on_accent),
-                                text("Save status media").size(12).color(pal.on_accent),
-                            ]
-                            .align_y(Alignment::Center)
-                            .spacing(6),
-                        )
-                        .padding([7, 12])
-                        .style(move |_t, s| primary_btn(pal, s))
-                        .on_press(UiMsg::SaveMediaAs(lp.clone(), fname)),
-                    ]
-                    .spacing(8),
-                );
-            }
-        }
-        if !st.body.trim().is_empty() {
-            viewer = viewer.push(
-                container(
-                    text(&st.body)
-                        .size(18)
-                        .shaping(text::Shaping::Advanced)
-                        .color(pal.text_primary),
-                )
-                .width(Length::Fill)
-                .padding(24)
-                .style(move |_| inner_surface(pal)),
-            );
-        }
-        if !is_own_status {
-            viewer = viewer.push(
-                row![
-                    text_input("Reply to this status...", status_reply_draft)
-                        .on_input(UiMsg::StatusReplyDraftChanged)
-                        .on_submit(UiMsg::SendStatusReply)
-                        .padding(9)
-                        .style(move |_t, s| input_style(pal, s)),
-                    button(text("Like").size(12).color(pal.accent))
-                        .padding([9, 14])
-                        .style(move |_t, s| subtle_btn(pal, s))
-                        .on_press(UiMsg::LikeStatus(st.id.clone(), st.sender_jid.clone())),
-                    button(text("Reply").size(12).color(pal.on_accent))
-                        .padding([9, 16])
-                        .style(move |_t, s| primary_btn(pal, s))
-                        .on_press(UiMsg::SendStatusReply),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(8),
-            );
-        }
-        // Viewed-by list is strictly for YOUR OWN status updates (never shown on other people's statuses).
-        if is_own_status && !status_viewers.is_empty() {
-            let mut viewers_col = column![
-                text(format!("Viewed by {}", status_viewers.len()))
-                    .size(12)
-                    .color(pal.accent),
-            ]
-            .spacing(4);
-            for (viewer_name, ts) in status_viewers.iter().take(20) {
-                viewers_col = viewers_col.push(
-                    row![
-                        text(viewer_name.clone())
-                            .size(12)
-                            .shaping(text::Shaping::Advanced)
-                            .color(pal.text_primary),
-                        horizontal_space(),
-                        text(formatting::format_chat_list_time(*ts))
-                            .size(11)
-                            .color(pal.text_muted),
-                    ]
-                    .align_y(Alignment::Center),
-                );
-            }
-            viewer = viewer.push(
-                container(viewers_col)
-                    .width(Length::Fill)
-                    .padding(10)
-                    .style(move |_| inner_surface(pal)),
-            );
-        }
-        return pane_shell(pal, icons::STATUS, "Status update", "Contact status viewer", card(pal, "Viewing Status", viewer));
-    }
-
-    let swatches: [(u32, Color, &'static str); 5] = [
-        (0xFF075E54, Color::from_rgb(0.027, 0.369, 0.329), "Emerald"),
-        (0xFF1F2C34, Color::from_rgb(0.122, 0.173, 0.204), "Slate"),
-        (0xFF4A154B, Color::from_rgb(0.290, 0.082, 0.294), "Plum"),
-        (0xFF8C2D19, Color::from_rgb(0.549, 0.176, 0.098), "Terracotta"),
-        (0xFF1A4B7C, Color::from_rgb(0.102, 0.294, 0.486), "Ocean"),
-    ];
-    let active_swatch_color = swatches
-        .iter()
-        .find(|(a, _, _)| *a == selected_bg_argb)
-        .map(|(_, c, _)| *c)
-        .unwrap_or(Color::from_rgb(0.027, 0.369, 0.329));
-
-    let swatch_row = row(swatches.into_iter().map(|(argb, color, name)| {
-        let active = argb == selected_bg_argb;
-        button(text(name).size(11).color(Color::WHITE))
-            .padding([5, 10])
-            .style(move |_t, _s| button::Style {
-                background: Some(Background::Color(color)),
-                text_color: Color::WHITE,
-                border: Border {
-                    color: if active { pal.text_primary } else { Color::TRANSPARENT },
-                    width: if active { 2.0 } else { 0.0 },
-                    radius: 8.0.into(),
-                },
-                ..Default::default()
-            })
-            .on_press(UiMsg::SelectStatusColor(argb))
-            .into()
-    }))
-    .spacing(8);
-
-    let preview_stage: Element<'a, UiMsg> = if let Some((path, is_video, maybe_handle)) = pending_media {
-        let fname = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "status_media".to_string());
-        let mut stage_col = column![
-            row![
-                icons::icon(if *is_video { icons::VIDEO } else { icons::PHOTO }, 18.0, pal.accent),
-                text(format!(
-                    "{}: {fname}",
-                    if *is_video { "Video status staged" } else { "Photo status staged" }
-                ))
-                .size(14)
-                .color(pal.text_primary),
-                horizontal_space(),
-                button(text("Remove").size(12).color(pal.danger))
-                    .padding([4, 10])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::ClearStatusMedia),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(8),
-        ]
-        .spacing(10);
-        if let Some(h) = maybe_handle {
-            stage_col = stage_col.push(
-                container(
-                    image(h.clone())
-                        .content_fit(ContentFit::Contain)
-                        .width(Length::Fill)
-                        .height(Length::Fixed(240.0)),
-                )
-                .width(Length::Fill)
-                .style(move |_| inner_surface(pal)),
-            );
-        }
-        stage_col.into()
-    } else {
-        container(
-            text(if draft.trim().is_empty() {
-                "Live status preview appears here..."
-            } else {
-                draft
-            })
-            .size(20)
-            .shaping(text::Shaping::Advanced)
-            .color(Color::WHITE),
-        )
-        .center_x(Length::Fill)
-        .center_y(Length::Fixed(180.0))
-        .padding(24)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(active_swatch_color)),
-            border: Border {
-                radius: 12.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .into()
-    };
-
-    let audience_row = row(StatusAudience::ALL.into_iter().map(|aud| {
-        pill_toggle(
-            pal,
-            aud.label(),
-            selected_audience == aud,
-            UiMsg::SetStatusAudience(aud),
-        )
-    }))
-    .spacing(6);
-
-    let font_row = row(StatusFont::ALL.into_iter().map(|f| {
-        pill_toggle(pal, f.label(), selected_font == f, UiMsg::SetStatusFont(f))
-    }))
-    .spacing(6);
-
-    let composer = card(
-        pal,
-        "Post a Status update (Text, Photo, or Video)",
-        column![
-            preview_stage,
-            row![
-                text("Privacy:").size(12).color(pal.text_muted),
-                audience_row,
-                horizontal_space(),
-                text("Font:").size(12).color(pal.text_muted),
-                font_row,
-            ]
-            .align_y(Alignment::Center)
-            .spacing(8),
-            text_input(
-                if pending_media.is_some() {
-                    "Add a caption for your photo/video status (optional)..."
-                } else {
-                    "Type a status update..."
-                },
-                draft,
-            )
-            .on_input(UiMsg::StatusDraftChanged)
-            .on_submit(UiMsg::PublishStatus)
-            .padding(10)
-            .style(move |_t, s| input_style(pal, s)),
-            row![
-                button(
-                    row![
-                        icons::icon(icons::PHOTO, 14.0, pal.accent),
-                        text("Upload Photo").size(12).color(pal.text_primary),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(6),
-                )
-                .padding([7, 12])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::PickStatusPhoto),
-                button(
-                    row![
-                        icons::icon(icons::VIDEO, 14.0, pal.accent),
-                        text("Upload Video").size(12).color(pal.text_primary),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(6),
-                )
-                .padding([7, 12])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::PickStatusVideo),
-                button(
-                    row![
-                        icons::icon(icons::MIC, 14.0, pal.accent),
-                        text("Voice").size(12).color(pal.text_primary),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(6),
-                )
-                .padding([7, 12])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::PickStatusAudio),
-                horizontal_space(),
-                button(text("Publish status").size(13).color(pal.on_accent))
-                    .padding([8, 18])
-                    .style(move |_t, s| primary_btn(pal, s))
-                    .on_press(UiMsg::PublishStatus),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(8),
-            swatch_row,
-        ]
-        .spacing(12),
-    );
-
-    pane_shell(
-        pal,
-        icons::STATUS,
-        "My Status",
-        "Share encrypted text, photo, or video updates with your contacts",
-        composer,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn view_channels_sidebar<'a>(
-    pal: Palette,
-    channels: &'a [ChannelItem],
-    avatars: &'a HashMap<String, image::Handle>,
-    selected_jid: Option<&'a str>,
-    invite_draft: &'a str,
-    new_channel_name: &'a str,
-    directory_query: &'a str,
-    directory_channels: &'a [DirectoryChannelItem],
-    loading: bool,
-    error: Option<&'a str>,
-) -> Element<'a, UiMsg> {
-    let top_bar = column![
-        row![
-            text_input("Paste channel invite link or code...", invite_draft)
-                .on_input(UiMsg::ChannelInviteChanged)
-                .on_submit(UiMsg::JoinChannel)
-                .padding(8)
-                .style(move |_t, s| input_style(pal, s)),
-            button(text("Follow").size(12).color(pal.on_accent))
-                .padding([8, 12])
-                .style(move |_t, s| primary_btn(pal, s))
-                .on_press(UiMsg::JoinChannel),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-        row![
-            text_input("Create new channel name...", new_channel_name)
-                .on_input(UiMsg::NewChannelNameChanged)
-                .on_submit(UiMsg::CreateChannel)
-                .padding(8)
-                .style(move |_t, s| input_style(pal, s)),
-            button(text("+ Create").size(12).color(pal.accent))
-                .padding([8, 12])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::CreateChannel),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-        row![
-            text_input("Discover public channels...", directory_query)
-                .on_input(UiMsg::ChannelDirectoryQueryChanged)
-                .on_submit(UiMsg::BrowseChannelsDirectory)
-                .padding(8)
-                .style(move |_t, s| input_style(pal, s)),
-            button(
-                row![
-                    icons::icon(icons::COMPASS, 13.0, pal.on_accent),
-                    text("Explore").size(12).color(pal.on_accent),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(4),
-            )
-            .padding([8, 10])
-            .style(move |_t, s| primary_btn(pal, s))
-            .on_press(UiMsg::BrowseChannelsDirectory),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    ]
-    .spacing(6);
-
-    let mut list = column![].spacing(4).padding([4, 10]);
-    if !directory_channels.is_empty() {
-        list = list.push(
-            text(format!("Discover Channels ({})", directory_channels.len()))
-                .size(11)
-                .color(pal.accent),
-        );
-        for dc in directory_channels.iter().take(12) {
-            let jid_follow = dc.jid.clone();
-            list = list.push(
-                container(
-                    row![
-                        column![
-                            row![
-                                text(&dc.name)
-                                    .size(13)
-                                    .shaping(text::Shaping::Advanced)
-                                    .color(pal.text_primary),
-                                if dc.verified {
-                                    Element::from(icons::icon(icons::VERIFIED, 13.0, pal.accent))
-                                } else {
-                                    Element::from(text("").size(1))
-                                },
-                            ]
-                            .align_y(Alignment::Center)
-                            .spacing(4),
-                            text(format!(
-                                "{} followers",
-                                format_follower_count(dc.subscribers)
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(subtle_btn(
+                                SharedString::from(format!("cp_rx_{pix}")),
+                                "React",
+                                pal,
+                                cx.listener(move |this, _, _, _| {
+                                    this.send_cmd(WaCommand::ReactToChannelPost {
+                                        jid: pj_rx.clone(),
+                                        server_id: sid,
+                                        emoji: "👍".into(),
+                                    });
+                                }),
                             ))
-                            .size(11)
-                            .color(pal.text_muted),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                        button(text("Follow").size(11).color(pal.on_accent))
-                            .padding([5, 10])
-                            .style(move |_t, s| primary_btn(pal, s))
-                            .on_press(UiMsg::FollowDirectoryChannel(jid_follow)),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(8),
-                )
-                .padding([7, 10])
-                .style(move |_| inner_surface(pal)),
-            );
-        }
-        list = list.push(text("Followed channels").size(11).color(pal.text_muted));
-    }
-    if loading && channels.is_empty() {
-        list = list.push(
-            container(text("Loading subscribed channels from WhatsApp...").size(12).color(pal.text_muted))
-                .padding(14),
-        );
-    } else if let Some(err) = error {
-        list = list.push(
-            container(
-                column![
-                    text("Could not refresh channels").size(13).color(pal.danger),
-                    text(err).size(11).color(pal.text_muted),
-                    button(text("Retry").size(12).color(pal.on_accent))
-                        .padding([6, 12])
-                        .style(move |_t, s| primary_btn(pal, s))
-                        .on_press(UiMsg::RefreshChannels),
-                ]
-                .spacing(8),
-            )
-            .padding(12)
-            .style(move |_| inner_surface(pal)),
-        );
-    }
-
-    if channels.is_empty() && !loading {
-        list = list.push(
-            container(
-                column![
-                    text("No followed channels yet").size(14).color(pal.text_primary),
-                    text("Click Refresh or paste an invite link above to follow a channel.")
-                        .size(12)
-                        .color(pal.text_muted),
-                ]
-                .spacing(6),
-            )
-            .padding(14),
-        );
-    } else {
-        for ch in channels {
-            let active = selected_jid == Some(ch.jid.as_str());
-            let jid_sel = ch.jid.clone();
-            let mut title_row = row![
-                text(&ch.name)
-                    .size(14)
-                    .shaping(text::Shaping::Advanced)
-                    .color(pal.text_primary),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(5);
-            if ch.verified {
-                title_row = title_row.push(icons::icon(icons::VERIFIED, 14.0, pal.accent));
-            }
-            title_row = title_row.push(horizontal_space());
-            if ch.muted {
-                title_row = title_row.push(icons::icon(icons::MUTE, 12.0, pal.text_muted));
-            }
-
-            let sub = if ch.subscribers > 0 {
-                format!("{} followers", format_follower_count(ch.subscribers))
-            } else {
-                "Click to open feed".to_string()
-            };
-            let ch_av_handle = avatars
-                .get(&ch.jid)
-                .or_else(|| avatars.get(formatting::strip_jid_user(&ch.jid)))
-                .cloned();
-            let ch_av: Element<'a, UiMsg> = if let Some(h) = ch_av_handle {
-                container(
-                    image(h)
-                        .content_fit(ContentFit::Cover)
-                        .width(Length::Fixed(44.0))
-                        .height(Length::Fixed(44.0)),
-                )
-                .width(Length::Fixed(44.0))
-                .height(Length::Fixed(44.0))
-                .clip(true)
-                .style(|_| container::Style {
-                    border: Border { radius: 22.0.into(), ..Default::default() },
-                    ..Default::default()
-                })
-                .into()
-            } else {
-                let init = ch
-                    .name
-                    .chars()
-                    .find(|c| c.is_alphanumeric())
-                    .unwrap_or('C')
-                    .to_ascii_uppercase()
-                    .to_string();
-                container(text(init).size(15).color(pal.accent))
-                    .center_x(Length::Fixed(44.0))
-                    .center_y(Length::Fixed(44.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.accent_dim)),
-                        border: Border { radius: 22.0.into(), ..Default::default() },
-                        ..Default::default()
-                    })
-                    .into()
-            };
-            list = list.push(
-                button(
-                    row![
-                        ch_av,
-                        column![
-                            title_row,
-                            text(sub).size(12).color(pal.text_muted),
-                        ]
-                        .spacing(3)
-                        .width(Length::Fill),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(10),
-                )
-                .width(Length::Fill)
-                .padding([9, 10])
-                .style(move |_t, s| list_row_btn(pal, active, s))
-                .on_press(UiMsg::SelectChannel(jid_sel)),
-            );
-        }
-    }
-
-    sidebar_shell_with_action(
-        pal,
-        "Channels",
-        button(text(if loading { "Loading..." } else { "Refresh" }).size(12).color(pal.text_primary))
-            .padding([6, 10])
-            .style(move |_t, s| subtle_btn(pal, s))
-            .on_press(UiMsg::RefreshChannels),
-        top_bar,
-        scrollable(list).height(Length::Fill),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn view_channel_detail<'a>(
-    pal: Palette,
-    channel: Option<&'a ChannelItem>,
-    avatars: &'a HashMap<String, image::Handle>,
-    posts: &'a [ChannelPost],
-    posts_loading: bool,
-    posts_error: Option<&'a str>,
-    show_channel_info: bool,
-    expanded_react_post: Option<u64>,
-    media_handles: &'a HashMap<PathBuf, image::Handle>,
-    video_state: &message_view::VideoBubbleState<'a>,
-    show_doodles: bool,
-    doodle_cache: &'a canvas::Cache,
-    channel_post_draft: &'a str,
-    channel_edit_name: &'a str,
-    channel_edit_desc: &'a str,
-    channel_followers: &'a [String],
-    channel_admin_summary: Option<&'a str>,
-    channel_insights: Option<&'a str>,
-    channel_admin_invite_draft: &'a str,
-) -> Element<'a, UiMsg> {
-    let Some(ch) = channel else {
-        return empty_detail_stage(
-            pal,
-            icons::CHANNELS,
-            "WhatsApp Channels",
-            "Select a followed channel on the left to read its posts, react, or forward updates.",
-            Some(("Refresh channels", UiMsg::RefreshChannels)),
-        );
-    };
-
-    let j1 = ch.jid.clone();
-    let j2 = ch.jid.clone();
-    let j3 = ch.jid.clone();
-    let muted = ch.muted;
-    let followers_label = if ch.subscribers > 0 {
-        format!("{} followers", format_follower_count(ch.subscribers))
-    } else {
-        "Public channel".to_string()
-    };
-    let ch_initial = ch
-        .name
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .unwrap_or('C')
-        .to_ascii_uppercase()
-        .to_string();
-
-    let header_avatar: Element<'a, UiMsg> = if let Some(h) = avatars.get(&ch.jid).cloned() {
-        container(
-            image(h)
-                .content_fit(ContentFit::Cover)
-                .width(Length::Fixed(40.0))
-                .height(Length::Fixed(40.0)),
-        )
-        .width(Length::Fixed(40.0))
-        .height(Length::Fixed(40.0))
-        .clip(true)
-        .style(|_| container::Style {
-            border: Border { radius: 20.0.into(), ..Default::default() },
-            ..Default::default()
-        })
-        .into()
-    } else {
-        container(text(ch_initial.clone()).size(16).color(pal.accent))
-            .center_x(Length::Fixed(40.0))
-            .center_y(Length::Fixed(40.0))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(pal.accent_dim)),
-                border: Border { radius: 20.0.into(), ..Default::default() },
-                ..Default::default()
-            })
-            .into()
-    };
-
-    let title_trigger = button(
-        row![
-            header_avatar,
-            column![
-                row![
-                    text(&ch.name)
-                        .size(16)
-                        .font(iced::Font {
-                            weight: iced::font::Weight::Medium,
-                            ..iced::Font::DEFAULT
-                        })
-                        .shaping(text::Shaping::Advanced)
-                        .color(pal.text_primary),
-                    if ch.verified {
-                        Element::from(icons::icon(icons::VERIFIED, 15.0, pal.accent))
-                    } else {
-                        Element::from(text(""))
-                    },
-                ]
-                .align_y(Alignment::Center)
-                .spacing(6),
-                text(format!("{followers_label} · Click for channel info"))
-                    .size(11)
-                    .color(pal.text_muted),
-            ]
-            .spacing(2),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(12),
-    )
-    .padding([2, 6])
-    .style(move |_t, s| list_row_btn(pal, false, s))
-    .on_press(UiMsg::ToggleChannelInfo);
-
-    let header = container(
-        row![
-            title_trigger,
-            horizontal_space(),
-            button(icons::icon(
-                icons::INFO,
-                17.0,
-                if show_channel_info { pal.accent } else { pal.text_muted },
-            ))
-            .padding(8)
-            .style(move |_t, s| list_row_btn(pal, show_channel_info, s))
-            .on_press(UiMsg::ToggleChannelInfo),
-            button(text("Reload feed").size(12).color(pal.text_primary))
-                .padding([6, 10])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::SelectChannel(j3)),
-            button(text(if muted { "Unmute" } else { "Mute" }).size(12).color(pal.text_primary))
-                .padding([6, 10])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::ToggleMuteChannel(j1.clone(), !muted)),
-            button(text("Sync add-ons").size(11).color(pal.accent))
-                .padding([6, 10])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::FetchChannelMyAddOns(j1.clone())),
-            button(text("Admin mute").size(11).color(pal.text_muted))
-                .padding([6, 10])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::ToggleChannelAdminMute(j1.clone(), !muted)),
-            button(text("Unfollow").size(12).color(pal.danger))
-                .padding([6, 10])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::LeaveChannel(j2.clone())),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(8),
-    )
-    .width(Length::Fill)
-    .padding([10, 18])
-    .style(move |_| container::Style {
-        background: Some(Background::Color(pal.bg_chrome)),
-        border: Border {
-            color: pal.border_subtle,
-            width: 1.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-
-    let mut feed = column![].spacing(12);
-
-    if posts_loading {
-        feed = feed.push(
-            container(text("Loading channel posts...").size(13).color(pal.text_muted))
-                .padding(16)
-                .style(move |_| surface_card(pal)),
-        );
-    } else if let Some(err) = posts_error {
-        feed = feed.push(
-            container(
-                column![
-                    text("Could not load channel posts").size(13).color(pal.danger),
-                    text(err).size(12).color(pal.text_muted),
-                ]
-                .spacing(6),
-            )
-            .width(Length::Fill)
-            .padding(14)
-            .style(move |_| surface_card(pal)),
-        );
-    } else if posts.is_empty() {
-        feed = feed.push(
-            container(
-                text("No recent posts returned for this channel.")
-                    .size(13)
-                    .color(pal.text_muted),
-            )
-            .width(Length::Fill)
-            .padding(16)
-            .style(move |_| surface_card(pal)),
-        );
-    } else {
-        let mut last_day: Option<(i16, i8, i8)> = None;
-        for post in posts {
-            let cur_day = formatting::local_day_key(post.ts);
-            if cur_day != last_day && cur_day.is_some() {
-                last_day = cur_day;
-                let div = formatting::format_date_divider(post.ts);
-                if !div.is_empty() {
-                    feed = feed.push(message_view::render_date_divider(pal, div));
-                }
-            }
-
-            let mut pcol = column![].spacing(8);
-            let post_vid_id = format!("ch_{}_{}", ch.jid, post.server_id);
-            let is_active_ch_vid = video_state.active_msg_id == Some(post_vid_id.as_str());
-            let best_handle = if is_active_ch_vid {
-                video_state.frame.cloned()
-            } else {
-                None
-            }
-            .or_else(|| {
-                post.local_path
-                    .as_ref()
-                    .filter(|_| post.media_kind != Some(MediaKind::Video))
-                    .and_then(|p| media_handles.get(p))
-                    .cloned()
-            })
-            .or_else(|| {
-                post.thumb_path
-                    .as_ref()
-                    .and_then(|p| media_handles.get(p))
-                    .cloned()
-            });
-
-            if post.media_kind == Some(MediaKind::Video) {
-                let vid_frame: Element<'a, UiMsg> = if let Some(h) = best_handle {
-                    image(h)
-                        .content_fit(ContentFit::Contain)
-                        .width(Length::Fill)
-                        .height(Length::Fixed(240.0))
-                        .into()
-                } else {
-                    container(icons::icon(icons::VIDEO, 34.0, pal.text_muted))
-                        .center_x(Length::Fill)
-                        .center_y(Length::Fixed(240.0))
-                        .style(|_| container::Style {
-                            background: Some(Background::Color(Color::from_rgb(0.08, 0.09, 0.10))),
-                            ..Default::default()
-                        })
-                        .into()
-                };
-                let click_msg = if let Some(lp) = &post.local_path {
-                    UiMsg::TogglePlayVideo(crate::types::MessageId::new(post_vid_id), lp.clone())
-                } else {
-                    UiMsg::DownloadChannelMedia(ch.jid.clone(), post.server_id, MediaKind::Video)
-                };
-                let overlay_badge: Element<'a, UiMsg> = if is_active_ch_vid && video_state.playing {
-                    Element::from(text("").size(1))
-                } else {
-                    let icon_b = if post.local_path.is_some() { icons::PLAY } else { icons::DOWNLOAD };
-                    let lbl = if post.local_path.is_some() { "Play video" } else { "Download & Play" };
-                    container(
-                        row![
-                            icons::icon(icon_b, 16.0, Color::WHITE),
-                            text(lbl).size(12).color(Color::WHITE),
-                        ]
-                        .align_y(Alignment::Center)
-                        .spacing(6),
-                    )
-                    .padding([8, 16])
-                    .style(|_| container::Style {
-                        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.62))),
-                        border: Border {
-                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.24),
-                            width: 1.0,
-                            radius: 20.0.into(),
-                        },
-                        ..Default::default()
-                    })
-                    .into()
-                };
-                pcol = pcol.push(
-                    container(
-                        button(
-                            stack![
-                                vid_frame,
-                                container(overlay_badge)
-                                    .center_x(Length::Fill)
-                                    .center_y(Length::Fixed(240.0)),
-                            ]
-                            .width(Length::Fill)
-                            .height(Length::Fixed(240.0)),
-                        )
-                        .width(Length::Fill)
-                        .padding(0)
-                        .style(|_t, _s| button::Style::default())
-                        .on_press(click_msg),
-                    )
-                    .width(Length::Fill)
-                    .height(Length::Fixed(240.0))
-                    .style(|_| container::Style {
-                        border: Border { radius: 8.0.into(), ..Default::default() },
-                        ..Default::default()
-                    }),
-                );
-                if let Some(lp) = &post.local_path {
-                    pcol = pcol.push(
-                        row![
-                            if is_active_ch_vid {
-                                Element::from(
-                                    button(text(if video_state.muted { "Muted" } else { "Audio" }).size(11).color(pal.text_primary))
-                                        .padding([4, 9])
-                                        .style(move |_t, s| subtle_btn(pal, s))
-                                        .on_press(UiMsg::ToggleVideoMute),
-                                )
-                            } else {
-                                Element::from(text("").size(1))
-                            },
-                            horizontal_space(),
-                            button(text("Open external").size(11).color(pal.text_muted))
-                                .padding([4, 9])
-                                .style(move |_t, s| subtle_btn(pal, s))
-                                .on_press(UiMsg::OpenMediaFile(lp.clone())),
-                            button(text("Save").size(11).color(pal.accent))
-                                .padding([4, 9])
-                                .style(move |_t, s| subtle_btn(pal, s))
-                                .on_press(UiMsg::SaveMediaAs(lp.clone(), format!("Channel_{}.mp4", post.server_id))),
-                        ]
-                        .spacing(6),
-                    );
-                }
-            } else if let Some(h) = best_handle {
-                let open_msg = if let Some(lp) = &post.local_path {
-                    UiMsg::OpenLightbox(
-                        lp.clone(),
-                        format!("{}_{}.jpg", ch.name, post.server_id),
-                        "Channel photo".to_string(),
-                        Some(lp.clone()),
-                    )
-                } else if post.media_kind == Some(MediaKind::Image) {
-                    UiMsg::DownloadChannelMedia(ch.jid.clone(), post.server_id, MediaKind::Image)
-                } else if let Some(tp) = &post.thumb_path {
-                    UiMsg::OpenLightbox(
-                        tp.clone(),
-                        format!("{}_{}.jpg", ch.name, post.server_id),
-                        "Channel preview".to_string(),
-                        None,
-                    )
-                } else {
-                    UiMsg::ToggleChannelPostReactBar(post.server_id)
-                };
-                pcol = pcol.push(
-                    container(
-                        button(
-                            image(h)
-                                .content_fit(ContentFit::Contain)
-                                .width(Length::Fill)
-                                .height(Length::Fixed(240.0)),
-                        )
-                        .width(Length::Fill)
-                        .padding(0)
-                        .style(|_t, _s| button::Style::default())
-                        .on_press(open_msg),
-                    )
-                    .width(Length::Fill)
-                    .height(Length::Fixed(240.0))
-                    .style(|_| container::Style {
-                        border: Border { radius: 8.0.into(), ..Default::default() },
-                        ..Default::default()
-                    }),
-                );
-            } else if let Some(ml) = &post.media_label {
-                let dl_btn: Element<'a, UiMsg> = if let Some(mk) = post.media_kind {
-                    button(text(format!("{ml} · Click to load")).size(11).color(pal.accent))
-                        .padding([4, 10])
-                        .style(move |_t, s| subtle_btn(pal, s))
-                        .on_press(UiMsg::DownloadChannelMedia(ch.jid.clone(), post.server_id, mk))
-                        .into()
-                } else {
-                    container(text(ml).size(11).color(pal.accent))
-                        .padding([2, 8])
-                        .style(move |_| inner_surface(pal))
-                        .into()
-                };
-                pcol = pcol.push(dl_btn);
-            }
-            if !post.body.trim().is_empty() {
-                pcol = pcol.push(message_view::render_rich_body(pal, post.body.clone()));
-            }
-
-            // Compact WhatsApp channel footer: views + HH:MM + subtle react toggle
-            let mut meta_row = row![].spacing(8).align_y(Alignment::Center);
-            meta_row = meta_row.push(
-                button(icons::icon(icons::SMILE, 14.0, pal.text_muted))
-                    .padding([3, 6])
-                    .style(move |_t, s| list_row_btn(pal, expanded_react_post == Some(post.server_id), s))
-                    .on_press(UiMsg::ToggleChannelPostReactBar(post.server_id)),
-            );
-            meta_row = meta_row.push(horizontal_space());
-            if let Some(v) = post.views {
-                meta_row = meta_row.push(
-                    text(format!("{} views", format_follower_count(v)))
-                        .size(11)
-                        .color(pal.text_muted),
-                );
-            }
-            meta_row = meta_row.push(
-                text(formatting::format_local_time(post.ts))
-                    .size(11)
-                    .color(pal.text_muted),
-            );
-            pcol = pcol.push(meta_row);
-
-            let post_bubble = container(pcol)
-                .width(Length::Fill)
-                .padding([12, 14])
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(pal.bg_incoming)),
-                    border: Border {
-                        color: pal.border_subtle,
-                        width: 1.0,
-                        radius: 12.0.into(),
-                    },
-                    ..Default::default()
-                });
-
-            let mut post_unit = column![post_bubble].spacing(5);
-            // Authentic WhatsApp Channel reaction pills (actual counts + expandable picker on click)
-            let mut rx_row = row![].spacing(6).align_y(Alignment::Center);
-            let mut has_pills = false;
-            for (emoji, cnt) in post.reactions.iter().take(6) {
-                has_pills = true;
-                let cjid = ch.jid.clone();
-                let sid = post.server_id;
-                let em = emoji.clone();
-                rx_row = rx_row.push(
-                    button(
-                        text(format!("{emoji} {}", format_follower_count(*cnt)))
-                            .size(12)
-                            .shaping(text::Shaping::Advanced)
-                            .color(pal.text_primary),
-                    )
-                    .padding([3, 9])
-                    .style(move |_t, s| button::Style {
-                        background: Some(Background::Color(if matches!(s, button::Status::Hovered) {
-                            pal.bg_hover
-                        } else {
-                            pal.bg_popover
-                        })),
-                        text_color: pal.text_primary,
-                        border: Border {
-                            color: pal.border_subtle,
-                            width: 1.0,
-                            radius: 12.0.into(),
-                        },
-                        ..Default::default()
-                    })
-                    .on_press(UiMsg::ReactChannelPost(cjid, sid, em)),
-                );
-            }
-            if expanded_react_post == Some(post.server_id) {
-                has_pills = true;
-                let ch_quick = ["👍", "❤️", "😂", "😮", "🙏", "🔥"];
-                emoji_sprites::warm_batch(ch_quick);
-                for quick_em in ch_quick {
-                    let cjid_em = ch.jid.clone();
-                    rx_row = rx_row.push(
-                        button(emoji_sprites::render_emoji(quick_em, 17.0))
-                            .padding([3, 7])
-                            .style(move |_t, s| subtle_btn(pal, s))
-                            .on_press(UiMsg::ReactChannelPost(
-                                cjid_em,
-                                post.server_id,
-                                quick_em.to_string(),
-                            )),
-                    );
-                }
-                if ch.is_admin {
-                    let cjid_del = ch.jid.clone();
-                    let sid_del = post.server_id;
-                    let cjid_pin = ch.jid.clone();
-                    let cjid_unpin = ch.jid.clone();
-                    rx_row = rx_row
-                        .push(
-                            button(text("Pin").size(11).color(pal.accent))
-                                .padding([3, 7])
-                                .style(move |_t, s| subtle_btn(pal, s))
-                                .on_press(UiMsg::PinChannelPost(cjid_pin, sid_del, true)),
-                        )
-                        .push(
-                            button(text("Unpin").size(11).color(pal.text_muted))
-                                .padding([3, 7])
-                                .style(move |_t, s| subtle_btn(pal, s))
-                                .on_press(UiMsg::PinChannelPost(cjid_unpin, sid_del, false)),
-                        )
-                        .push(
-                            button(text("Edit w/ draft").size(11).color(pal.text_primary))
-                                .padding([3, 7])
-                                .style(move |_t, s| subtle_btn(pal, s))
-                                .on_press(UiMsg::EditChannelPost(ch.jid.clone(), sid_del.to_string())),
-                        )
-                        .push(
-                            button(text("AI label").size(11).color(pal.text_muted))
-                                .padding([3, 7])
-                                .style(move |_t, s| subtle_btn(pal, s))
-                                .on_press(UiMsg::LabelChannelPostAi(ch.jid.clone(), sid_del)),
-                        )
-                        .push(
-                            button(text("Paid ad").size(11).color(pal.text_muted))
-                                .padding([3, 7])
-                                .style(move |_t, s| subtle_btn(pal, s))
-                                .on_press(UiMsg::LabelChannelPostPaidPartnership(ch.jid.clone(), sid_del)),
-                        )
-                        .push(
-                            button(text("Delete post").size(11).color(pal.danger))
-                                .padding([3, 7])
-                                .style(move |_t, s| subtle_btn(pal, s))
-                                .on_press(UiMsg::DeleteChannelPost(cjid_del, sid_del.to_string())),
-                        )
-                        .push(
-                            button(text("Voters").size(11).color(pal.text_muted))
-                                .padding([3, 7])
-                                .style(move |_t, s| subtle_btn(pal, s))
-                                .on_press(UiMsg::FetchChannelPollVoters(ch.jid.clone(), sid_del)),
-                        )
-                        .push(
-                            button(text("Reactors").size(11).color(pal.text_muted))
-                                .padding([3, 7])
-                                .style(move |_t, s| subtle_btn(pal, s))
-                                .on_press(UiMsg::FetchChannelReactionSenders(ch.jid.clone(), sid_del)),
-                        );
-                }
-                if post.media_label.as_deref() == Some("Poll") {
-                    rx_row = rx_row.push(
-                        button(text("Vote Yes").size(11).color(pal.accent))
-                            .padding([3, 7])
-                            .style(move |_t, s| subtle_btn(pal, s))
-                            .on_press(UiMsg::VoteChannelPoll(
-                                ch.jid.clone(),
-                                post.server_id,
-                                vec!["Yes".to_string()],
-                            )),
-                    );
-                }
-            }
-            if has_pills {
-                post_unit = post_unit.push(container(rx_row.wrap()).padding([0, 6]));
-            }
-
-            feed = feed.push(post_unit);
-        }
-    }
-
-    let feed_scroll = scrollable(
-        container(container(feed).max_width(640.0).width(Length::Fill))
-            .width(Length::Fill)
-            .center_x(Length::Fill)
-            .padding([16, 20]),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill);
-
-    // Clip the feed viewport explicitly so scrolled images never bleed over the header or bottom bar.
-    let feed_canvas: Element<'a, UiMsg> = container(if show_doodles {
-        Element::from(
-            stack![
-                canvas_fx::doodle_wallpaper(pal.doodle_ink, doodle_cache),
-                feed_scroll,
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-    } else {
-        feed_scroll.into()
-    })
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .clip(true)
-    .into();
-
-    let mut center_col = column![header, feed_canvas]
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-    if ch.is_admin {
-        let ch_jid_post = ch.jid.clone();
-        let ch_jid_poll = ch.jid.clone();
-        let ch_jid_img = ch.jid.clone();
-        let post_bar = container(
-            row![
-                text_input("Publish channel update...", channel_post_draft)
-                    .on_input(UiMsg::ChannelPostDraftChanged)
-                    .on_submit(UiMsg::PublishChannelText(ch_jid_post.clone()))
-                    .padding(8)
-                    .style(move |_t, s| input_style(pal, s)),
-                button(icons::icon(icons::PHOTO, 16.0, pal.accent))
-                    .padding([8, 10])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::PickChannelImage(ch_jid_img)),
-                button(text("Post").size(12).color(pal.on_accent))
-                    .padding([8, 14])
-                    .style(move |_t, s| primary_btn(pal, s))
-                    .on_press(UiMsg::PublishChannelText(ch_jid_post)),
-                button(text("Poll").size(12).color(pal.accent))
-                    .padding([8, 12])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::PublishChannelPoll(ch_jid_poll)),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(8),
-        )
-        .width(Length::Fill)
-        .padding([10, 16])
-        .style(move |_| container::Style {
-            background: Some(Background::Color(pal.bg_chrome)),
-            border: Border { color: pal.border_subtle, width: 1.0, ..Default::default() },
-            ..Default::default()
-        });
-        center_col = center_col.push(post_bar);
-    }
-
-    let center_pane = container(center_col)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(pal.bg_app)),
-        ..Default::default()
-    });
-
-    if !show_channel_info {
-        return center_pane.into();
-    }
-
-    // WhatsApp Web right-side Channel Info drawer (keeps About & links out of the main post stream)
-    let info_avatar: Element<'a, UiMsg> = if let Some(h) = avatars.get(&ch.jid).cloned() {
-        container(
-            image(h)
-                .content_fit(ContentFit::Contain)
-                .width(Length::Fixed(80.0))
-                .height(Length::Fixed(80.0)),
-        )
-        .width(Length::Fixed(80.0))
-        .height(Length::Fixed(80.0))
-        .style(|_| container::Style {
-            border: Border { radius: 40.0.into(), ..Default::default() },
-            ..Default::default()
-        })
-        .into()
-    } else {
-        container(text(ch_initial).size(30).color(pal.accent))
-            .center_x(Length::Fixed(80.0))
-            .center_y(Length::Fixed(80.0))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(pal.accent_dim)),
-                border: Border { radius: 40.0.into(), ..Default::default() },
-                ..Default::default()
-            })
-            .into()
-    };
-    let mut info_col = column![
-        container(
-            column![
-                info_avatar,
-                text(&ch.name)
-                    .size(18)
-                    .font(iced::Font {
-                        weight: iced::font::Weight::Medium,
-                        ..iced::Font::DEFAULT
-                    })
-                    .shaping(text::Shaping::Advanced)
-                    .color(pal.text_primary),
-                text(format!("Public channel · {followers_label}"))
-                    .size(12)
-                    .color(pal.text_muted),
-            ]
-            .align_x(Alignment::Center)
-            .spacing(8),
-        )
-        .center_x(Length::Fill)
-        .width(Length::Fill)
-        .padding([20, 16])
-        .style(move |_| container::Style {
-            background: Some(Background::Color(pal.bg_list)),
-            ..Default::default()
-        }),
-    ]
-    .spacing(8);
-
-    if !ch.description.trim().is_empty() {
-        info_col = info_col.push(
-            container(
-                column![
-                    text("About").size(12).color(pal.accent),
-                    message_view::render_rich_body(pal, ch.description.clone()),
-                ]
-                .spacing(6),
-            )
-            .width(Length::Fill)
-            .padding([14, 16])
-            .style(move |_| container::Style {
-                background: Some(Background::Color(pal.bg_list)),
-                ..Default::default()
-            }),
-        );
-    }
-
-    let j_upd = ch.jid.clone();
-    let j_fol = ch.jid.clone();
-    let j_adm = ch.jid.clone();
-    let j_ins = ch.jid.clone();
-    let j_inv = ch.jid.clone();
-    let j_acc = ch.jid.clone();
-    let j_pic = ch.jid.clone();
-    let j_rmpic = ch.jid.clone();
-    let j_own = ch.jid.clone();
-    let j_dem = ch.jid.clone();
-    let j_del = ch.jid.clone();
-    let mut admin_tools = column![
-        text("Channel admin").size(12).color(pal.accent),
-        text_input("New channel name...", channel_edit_name)
-            .on_input(UiMsg::ChannelEditNameChanged)
-            .padding(7)
-            .size(12)
-            .style(move |_t, s| input_style(pal, s)),
-        text_input("New description...", channel_edit_desc)
-            .on_input(UiMsg::ChannelEditDescChanged)
-            .padding(7)
-            .size(12)
-            .style(move |_t, s| input_style(pal, s)),
-        row![
-            button(text("Update info").size(11).color(pal.on_accent))
-                .padding([6, 10])
-                .style(move |_t, s| primary_btn(pal, s))
-                .on_press(UiMsg::UpdateChannelInfo(j_upd)),
-            button(text("Followers").size(11).color(pal.text_primary))
-                .padding([6, 10])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::FetchChannelFollowers(j_fol)),
-            button(text("Admins").size(11).color(pal.text_primary))
-                .padding([6, 10])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::FetchChannelAdminInfo(j_adm)),
-            button(text("Insights").size(11).color(pal.accent))
-                .padding([6, 10])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::FetchChannelInsights(j_ins)),
-        ]
-        .spacing(6),
-        row![
-            text_input("Invite admin JID or phone...", channel_admin_invite_draft)
-                .on_input(UiMsg::ChannelAdminInviteDraftChanged)
-                .on_submit(UiMsg::InviteChannelAdmin(j_inv.clone()))
-                .padding(6)
-                .size(11)
-                .style(move |_t, s| input_style(pal, s)),
-            button(text("Invite").size(11).color(pal.on_accent))
-                .padding([5, 9])
-                .style(move |_t, s| primary_btn(pal, s))
-                .on_press(UiMsg::InviteChannelAdmin(j_inv)),
-            button(text("Accept").size(11).color(pal.accent))
-                .padding([5, 9])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::AcceptChannelAdminInvite(j_acc)),
-        ]
-        .spacing(6),
-        row![
-            button(text("Set photo").size(11).color(pal.text_primary))
-                .padding([5, 9])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::PickChannelPicture(j_pic)),
-            button(text("Rm photo").size(11).color(pal.danger))
-                .padding([5, 9])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::RemoveChannelPicture(j_rmpic)),
-            button(text("Transfer owner").size(11).color(pal.text_primary))
-                .padding([5, 9])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::ChangeChannelOwner(j_own)),
-            button(text("Demote admin").size(11).color(pal.danger))
-                .padding([5, 9])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::DemoteChannelAdmin(j_dem)),
-        ]
-        .spacing(6)
-        .wrap(),
-    ]
-    .spacing(6);
-    if let Some(ins) = channel_insights {
-        admin_tools = admin_tools.push(text(format!("Insights: {ins}")).size(11).color(pal.accent));
-    }
-    if let Some(adm) = channel_admin_summary {
-        admin_tools = admin_tools.push(text(format!("Admins: {adm}")).size(11).color(pal.text_muted));
-    }
-    if !channel_followers.is_empty() {
-        admin_tools = admin_tools.push(
-            text(format!(
-                "Followers ({}): {}",
-                channel_followers.len(),
-                channel_followers.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
-            ))
-            .size(11)
-            .color(pal.text_muted),
-        );
-    }
-    if ch.is_admin {
-        info_col = info_col.push(
-            container(admin_tools)
-                .width(Length::Fill)
-                .padding([12, 16])
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(pal.bg_list)),
-                    ..Default::default()
-                }),
-        );
-    }
-
-    info_col = info_col.push(
-        container(
-            column![
-                button(
-                    row![
-                        icons::icon(if muted { icons::BELL } else { icons::MUTE }, 16.0, pal.text_primary),
-                        text(if muted { "Unmute notifications" } else { "Mute notifications" })
-                            .size(13)
-                            .color(pal.text_primary),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(10),
-                )
-                .width(Length::Fill)
-                .padding([8, 10])
-                .style(move |_t, s| list_row_btn(pal, false, s))
-                .on_press(UiMsg::ToggleMuteChannel(j1, !muted)),
-                button(
-                    row![
-                        icons::icon(icons::LOGOUT, 16.0, pal.danger),
-                        text("Unfollow channel").size(13).color(pal.danger),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(10),
-                )
-                .width(Length::Fill)
-                .padding([8, 10])
-                .style(move |_t, s| list_row_btn(pal, false, s))
-                .on_press(UiMsg::LeaveChannel(j2)),
-                button(
-                    row![
-                        icons::icon(icons::TRASH, 16.0, pal.danger),
-                        text("Delete channel").size(13).color(pal.danger),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(10),
-                )
-                .width(Length::Fill)
-                .padding([8, 10])
-                .style(move |_t, s| list_row_btn(pal, false, s))
-                .on_press(UiMsg::DeleteChannel(j_del)),
-            ]
-            .spacing(4),
-        )
-        .width(Length::Fill)
-        .padding([12, 16])
-        .style(move |_| container::Style {
-            background: Some(Background::Color(pal.bg_list)),
-            ..Default::default()
-        }),
-    );
-
-    let info_drawer = container(
-        column![
-            container(
-                row![
-                    button(icons::icon(icons::CLOSE, 17.0, pal.text_muted))
-                        .padding(6)
-                        .style(move |_t, s| list_row_btn(pal, false, s))
-                        .on_press(UiMsg::ToggleChannelInfo),
-                    text("Channel info").size(15).color(pal.text_primary),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(12),
-            )
-            .width(Length::Fill)
-            .padding([12, 16])
-            .style(move |_| container::Style {
-                background: Some(Background::Color(pal.bg_chrome)),
-                border: Border {
-                    color: pal.border_subtle,
-                    width: 1.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-            scrollable(info_col).width(Length::Fill).height(Length::Fill),
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill),
-    )
-    .width(Length::Fixed(340.0))
-    .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(pal.bg_app)),
-        border: Border {
-            color: pal.border_subtle,
-            width: 1.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-
-    row![center_pane, info_drawer]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-}
-
-fn format_follower_count(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 10_000 {
-        format!("{:.1}K", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
-}
-
-pub fn view_communities_sidebar<'a>(
-    pal: Palette,
-    communities: &'a [CommunityItem],
-    avatars: &'a HashMap<String, image::Handle>,
-    chats: &'a [ChatRow],
-    selected_jid: Option<&'a str>,
-    loading: bool,
-    error: Option<&'a str>,
-) -> Element<'a, UiMsg> {
-    let mut list = column![].spacing(4).padding([4, 10]);
-    if loading && communities.is_empty() {
-        list = list.push(
-            container(text("Loading Communities from WhatsApp...").size(12).color(pal.text_muted))
-                .padding(14),
-        );
-    } else if let Some(err) = error {
-        list = list.push(
-            container(
-                column![
-                    text("Could not load Communities").size(13).color(pal.danger),
-                    text(err).size(11).color(pal.text_muted),
-                    button(text("Retry").size(12).color(pal.on_accent))
-                        .padding([6, 12])
-                        .style(move |_t, s| primary_btn(pal, s))
-                        .on_press(UiMsg::RefreshCommunities),
-                ]
-                .spacing(8),
-            )
-            .padding(12)
-            .style(move |_| inner_surface(pal)),
-        );
-    }
-
-    if communities.is_empty() && !loading {
-        list = list.push(
-            container(
-                column![
-                    text("No Communities found").size(14).color(pal.text_primary),
-                    text("Communities you belong to and their linked subgroups appear here.")
-                        .size(12)
-                        .color(pal.text_muted),
-                ]
-                .spacing(6),
-            )
-            .padding(14),
-        );
-    } else {
-        for comm in communities {
-            let active = selected_jid == Some(comm.jid.as_str());
-            let cjid = comm.jid.clone();
-            let cjid_view_all = comm.jid.clone();
-            let comm_av_handle = avatars
-                .get(&comm.jid)
-                .or_else(|| avatars.get(formatting::strip_jid_user(&comm.jid)))
-                .cloned();
-            let comm_icon: Element<'a, UiMsg> = if let Some(h) = comm_av_handle {
-                container(
-                    image(h)
-                        .content_fit(ContentFit::Cover)
-                        .width(Length::Fixed(42.0))
-                        .height(Length::Fixed(42.0)),
-                )
-                .width(Length::Fixed(42.0))
-                .height(Length::Fixed(42.0))
-                .clip(true)
-                .style(|_| container::Style {
-                    border: Border { radius: 10.0.into(), ..Default::default() },
-                    ..Default::default()
-                })
-                .into()
-            } else {
-                container(icons::icon(icons::COMMUNITIES, 18.0, pal.accent))
-                    .center_x(Length::Fixed(42.0))
-                    .center_y(Length::Fixed(42.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.accent_dim)),
-                        border: Border { radius: 10.0.into(), ..Default::default() },
-                        ..Default::default()
-                    })
-                    .into()
-            };
-
-            let mut block = column![
-                button(
-                    row![
-                        comm_icon,
-                        text(&comm.name)
-                            .size(14)
-                            .font(iced::Font {
-                                weight: iced::font::Weight::Semibold,
-                                ..iced::Font::DEFAULT
+                            .when_some(
+                                post.media_kind
+                                    .filter(|_| post.local_path.is_none() && post.server_id != 0),
+                                |d, kind| {
+                                    d.child(subtle_btn(
+                                        SharedString::from(format!("cp_dl_{pix}")),
+                                        "Download",
+                                        pal,
+                                        cx.listener(move |this, _, _, _| {
+                                            this.send_cmd(WaCommand::DownloadChannelMedia {
+                                                channel_jid: pj_dl.clone(),
+                                                server_id: sid,
+                                                kind,
+                                            });
+                                        }),
+                                    ))
+                                },
+                            )
+                            .when(is_admin, |d| {
+                                d.child(subtle_btn(
+                                    SharedString::from(format!("cp_ed_{pix}")),
+                                    "Edit",
+                                    pal,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let new_text =
+                                            this.eco_input_b.read(cx).value().trim().to_string();
+                                        if !new_text.is_empty() {
+                                            this.send_cmd(WaCommand::EditChannelPost {
+                                                jid: pj_ed.clone(),
+                                                message_id: mid_ed.clone(),
+                                                new_text,
+                                            });
+                                        }
+                                    }),
+                                ))
                             })
-                            .shaping(text::Shaping::Advanced)
-                            .color(pal.text_primary),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(12),
-                )
-                .width(Length::Fill)
-                .padding([8, 8])
-                .style(move |_t, s| list_row_btn(pal, active, s))
-                .on_press(UiMsg::SelectCommunity(cjid)),
-            ]
-            .spacing(2);
-
-            // Show inline Announcements + up to 2 subgroups with real avatars & latest preview (WhatsApp Web parity).
-            for (sg_jid, sg_name) in comm.subgroups.iter().take(3) {
-                let chat_match = chats.iter().find(|c| c.jid.as_str() == sg_jid.as_str());
-                let preview_txt = chat_match
-                    .map(|c| c.last_preview.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("Open subgroup");
-                let ts_str = chat_match
-                    .filter(|c| c.last_ts > 0)
-                    .map(|c| formatting::format_chat_list_time(c.last_ts))
-                    .unwrap_or_default();
-                let sg_av_handle = avatars
-                    .get(sg_jid)
-                    .or_else(|| avatars.get(formatting::strip_jid_user(sg_jid)))
-                    .cloned();
-                let is_announce = sg_name.eq_ignore_ascii_case("Announcements")
-                    || sg_name.eq_ignore_ascii_case("Pengumuman");
-                let sg_icon: Element<'a, UiMsg> = if let Some(h) = sg_av_handle {
-                    container(
-                        image(h)
-                            .content_fit(ContentFit::Cover)
-                            .width(Length::Fixed(34.0))
-                            .height(Length::Fixed(34.0)),
-                    )
-                    .width(Length::Fixed(34.0))
-                    .height(Length::Fixed(34.0))
-                    .clip(true)
-                    .style(|_| container::Style {
-                        border: Border { radius: 17.0.into(), ..Default::default() },
-                        ..Default::default()
-                    })
-                    .into()
-                } else {
-                    container(icons::icon(
-                        if is_announce { icons::BROADCAST } else { icons::COMMUNITIES },
-                        15.0,
-                        pal.accent,
-                    ))
-                    .center_x(Length::Fixed(34.0))
-                    .center_y(Length::Fixed(34.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.accent_dim)),
-                        border: Border { radius: if is_announce { 8.0 } else { 17.0 }.into(), ..Default::default() },
-                        ..Default::default()
-                    })
-                    .into()
-                };
-                let sg_open_jid = Jid::new(sg_jid.clone());
-                block = block.push(
-                    button(
-                        row![
-                            sg_icon,
-                            column![
-                                row![
-                                    text(sg_name)
-                                        .size(13)
-                                        .shaping(text::Shaping::Advanced)
-                                        .color(pal.text_primary),
-                                    horizontal_space(),
-                                    text(ts_str).size(11).color(pal.text_muted),
-                                ]
-                                .align_y(Alignment::Center),
-                                text(preview_txt)
-                                    .size(11)
-                                    .shaping(text::Shaping::Advanced)
-                                    .color(pal.text_muted),
-                            ]
-                            .spacing(2)
-                            .width(Length::Fill),
-                        ]
-                        .align_y(Alignment::Center)
-                        .spacing(10),
-                    )
-                    .width(Length::Fill)
-                    .padding([6, 10])
-                    .style(move |_t, s| list_row_btn(pal, false, s))
-                    .on_press(UiMsg::SelectChat(sg_open_jid)),
-                );
-            }
-
-            block = block.push(
-                button(text("View all").size(12).color(pal.accent))
-                    .padding([6, 14])
-                    .style(move |_t, s| list_row_btn(pal, false, s))
-                    .on_press(UiMsg::SelectCommunity(cjid_view_all)),
+                            .when(is_admin, |d| {
+                                d.child(subtle_btn(
+                                    SharedString::from(format!("cp_pin_{pix}")),
+                                    "Pin",
+                                    pal,
+                                    cx.listener(move |this, _, _, _| {
+                                        this.send_cmd(WaCommand::PinChannelPost {
+                                            jid: pj_pin.clone(),
+                                            server_id: sid,
+                                            pin: true,
+                                        });
+                                    }),
+                                ))
+                            })
+                            .when(is_admin, |d| {
+                                d.child(subtle_btn(
+                                    SharedString::from(format!("cp_ai_{pix}")),
+                                    "Label AI",
+                                    pal,
+                                    cx.listener(move |this, _, _, _| {
+                                        this.send_cmd(WaCommand::LabelChannelPostAi {
+                                            jid: pj_ai.clone(),
+                                            server_id: sid,
+                                        });
+                                    }),
+                                ))
+                            })
+                            .when(is_admin, |d| {
+                                d.child(subtle_btn(
+                                    SharedString::from(format!("cp_paid_{pix}")),
+                                    "Label Paid",
+                                    pal,
+                                    cx.listener(move |this, _, _, _| {
+                                        this.send_cmd(WaCommand::LabelChannelPostPaidPartnership {
+                                            jid: pj_paid.clone(),
+                                            server_id: sid,
+                                        });
+                                    }),
+                                ))
+                            })
+                            .when(is_admin && !post.poll_options.is_empty(), |d| {
+                                d.child(subtle_btn(
+                                    SharedString::from(format!("cp_pv_{pix}")),
+                                    "Poll Voters",
+                                    pal,
+                                    cx.listener(move |this, _, _, _| {
+                                        this.send_cmd(WaCommand::FetchChannelPollVoters {
+                                            jid: pj_pv.clone(),
+                                            server_id: sid,
+                                        });
+                                    }),
+                                ))
+                            })
+                            .when(is_admin, |d| {
+                                d.child(subtle_btn(
+                                    SharedString::from(format!("cp_rs_{pix}")),
+                                    "Reactors",
+                                    pal,
+                                    cx.listener(move |this, _, _, _| {
+                                        this.send_cmd(WaCommand::FetchChannelReactionSenders {
+                                            jid: pj_rs.clone(),
+                                            server_id: sid,
+                                        });
+                                    }),
+                                ))
+                            })
+                            .when(is_admin, |d| {
+                                d.child(subtle_danger_btn(
+                                    SharedString::from(format!("cp_rm_{pix}")),
+                                    "Delete",
+                                    pal,
+                                    cx.listener(move |this, _, _, _| {
+                                        this.send_cmd(WaCommand::DeleteChannelPost {
+                                            jid: pj_rm.clone(),
+                                            message_id: mid_rm.clone(),
+                                        });
+                                    }),
+                                ))
+                            }),
+                    ),
             );
-            block = block.push(
-                container(text(""))
-                    .width(Length::Fill)
-                    .height(Length::Fixed(1.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.border_subtle)),
-                        ..Default::default()
-                    }),
-            );
-            list = list.push(block);
         }
     }
 
-    sidebar_shell_with_action(
+    if app.channel_loading {
+        posts_col = posts_col.child(
+            div()
+                .text_size(px(13.))
+                .text_color(pal.text_muted)
+                .child("Loading updates…"),
+        );
+    } else if app.channel_next.is_some() || app.channel_posts_error.is_some() {
+        let id = sel_jid.clone();
+        let next = app.channel_next;
+        posts_col = posts_col.child(subtle_btn(
+            "older_updates",
+            if app.channel_posts_error.is_some() {
+                "Retry"
+            } else {
+                "Load earlier updates"
+            },
+            pal,
+            cx.listener(move |this, _, _, cx| this.fetch_posts(id.clone(), next, cx)),
+        ));
+    }
+
+    // Composer & Admin Tools card
+    let composer_card = detail_card(
+        "Publish & Admin Tools",
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(input_wrap(app.eco_input_a.clone(), pal))
+                    .child(input_wrap(app.eco_input_b.clone(), pal)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(primary_btn(
+                        "ch_post_txt",
+                        "Post Text",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            let text = this.eco_input_a.read(cx).value().trim().to_string();
+                            if !text.is_empty() {
+                                this.send_cmd(WaCommand::PostChannelText {
+                                    jid: j_post.clone(),
+                                    text,
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "ch_post_img",
+                        "Post Image",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                let cap = this.eco_input_a.read(cx).value().trim().to_string();
+                                this.send_cmd(WaCommand::PostChannelImage {
+                                    jid: j_img.clone(),
+                                    path,
+                                    caption: (!cap.is_empty()).then_some(cap),
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "ch_post_poll",
+                        "Post Poll",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            let question = this.eco_input_a.read(cx).value().trim().to_string();
+                            let options: Vec<String> = this
+                                .eco_input_b
+                                .read(cx)
+                                .value()
+                                .split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if !question.is_empty() && options.len() >= 2 {
+                                this.send_cmd(WaCommand::PostChannelPoll {
+                                    jid: j_poll.clone(),
+                                    question,
+                                    options,
+                                    selectable_count: 1,
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "ch_upd_meta",
+                        "Update Info",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            let n = this.eco_input_a.read(cx).value().trim().to_string();
+                            let d = this.eco_input_b.read(cx).value().trim().to_string();
+                            this.send_cmd(WaCommand::UpdateChannel {
+                                jid: j_upd.clone(),
+                                name: (!n.is_empty()).then_some(n),
+                                description: (!d.is_empty()).then_some(d),
+                            });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "ch_set_pic",
+                        "Set Picture",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            if let Some(path) = rfd::FileDialog::new().pick_file()
+                                && let Ok(jpeg) = std::fs::read(&path)
+                            {
+                                this.send_cmd(WaCommand::SetChannelPicture {
+                                    jid: j_pic.clone(),
+                                    jpeg,
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "ch_rm_pic",
+                        "Remove Picture",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::RemoveChannelPicture {
+                                jid: j_rmpic.clone(),
+                            });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "ch_followers",
+                        "Followers",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::FetchChannelFollowers { jid: j_fol.clone() });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "ch_insights",
+                        "Insights",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::FetchChannelInsights { jid: j_ins.clone() });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "ch_adm_info",
+                        "Admin Info",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::FetchChannelAdminInfo { jid: j_adm.clone() });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "ch_addons",
+                        "My Add-Ons",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::FetchChannelMyAddOns { jid: j_add.clone() });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "ch_adm_mute",
+                        "Admin Mute",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::SetChannelAdminMute {
+                                jid: j_amute.clone(),
+                                muted: true,
+                            });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "ch_inv_adm",
+                        "Invite Admin",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            let user_jid = this.eco_input_a.read(cx).value().trim().to_string();
+                            if !user_jid.is_empty() {
+                                this.send_cmd(WaCommand::InviteChannelAdmin {
+                                    jid: j_inv.clone(),
+                                    user_jid,
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "ch_acc_adm",
+                        "Accept Invite",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::AcceptChannelAdminInvite {
+                                jid: j_acc.clone(),
+                            });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "ch_pend_inv",
+                        "Pending Invites",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::FetchChannelPendingInvites {
+                                jid: j_pend.clone(),
+                            });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "ch_rev_inv",
+                        "Revoke Invite",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            let user_jid = this.eco_input_a.read(cx).value().trim().to_string();
+                            if !user_jid.is_empty() {
+                                this.send_cmd(WaCommand::RevokeChannelAdminInvite {
+                                    jid: j_rev.clone(),
+                                    user_jid,
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "ch_adm_prof",
+                        "Admin Profile",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            let display_name = this.eco_input_b.read(cx).value().trim().to_string();
+                            if !display_name.is_empty() {
+                                this.send_cmd(WaCommand::UpdateChannelAdminProfile {
+                                    jid: j_prof.clone(),
+                                    display_name,
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "ch_chg_owner",
+                        "Transfer Owner",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            let user_jid = this.eco_input_a.read(cx).value().trim().to_string();
+                            if !user_jid.is_empty() {
+                                this.send_cmd(WaCommand::ChangeChannelOwner {
+                                    jid: j_own.clone(),
+                                    user_jid,
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "ch_demote_adm",
+                        "Demote Admin",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            let user_jid = this.eco_input_a.read(cx).value().trim().to_string();
+                            if !user_jid.is_empty() {
+                                this.send_cmd(WaCommand::DemoteChannelAdmin {
+                                    jid: j_dem.clone(),
+                                    user_jid,
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_danger_btn(
+                        "ch_delete",
+                        "Delete Channel",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::DeleteChannel { jid: j_del.clone() });
+                        }),
+                    )),
+            )
+            .when(!app.channel_insights_summary.is_empty(), |d| {
+                d.child(info_row("Insights", &app.channel_insights_summary, pal))
+            })
+            .when(!app.channel_admin_summary.is_empty(), |d| {
+                d.child(info_row("Admin info", &app.channel_admin_summary, pal))
+            })
+            .when(!app.channel_followers.is_empty(), |d| {
+                d.child(info_row(
+                    "Loaded followers",
+                    &app.channel_followers
+                        .iter()
+                        .take(6)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    pal,
+                ))
+            })
+            .when(!app.channel_enforcements.is_empty(), |d| {
+                let mut ecol = div().flex().flex_col().gap(px(4.0));
+                for enf in &app.channel_enforcements {
+                    ecol = ecol.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(pal.danger)
+                            .child(format!("{} · {}", enf.state, enf.reason)),
+                    );
+                }
+                d.child(ecol)
+            }),
         pal,
-        "Communities",
-        button(text(if loading { "Loading..." } else { "Refresh" }).size(12).color(pal.text_primary))
-            .padding([6, 10])
-            .style(move |_t, s| subtle_btn(pal, s))
-            .on_press(UiMsg::RefreshCommunities),
-        row![],
-        scrollable(list).height(Length::Fill),
+    );
+
+    let sub_line = if ch_subs > 0 {
+        format!("{} followers", format_follower_count(ch_subs))
+    } else {
+        "Channel".to_string()
+    };
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .h_full()
+        .bg(pal.bg_app)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .px(px(24.0))
+                .py(px(14.0))
+                .bg(pal.bg_chrome)
+                .border_b_1()
+                .border_color(pal.border_hairline)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(avatar_circle(app, &sel_jid, &ch_name, 40.0, pal))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(17.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(pal.text_primary)
+                                        .child(ch_name),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.text_muted)
+                                        .child(sub_line),
+                                ),
+                        ),
+                )
+                .child(header_actions),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("ch_detail_{sel_jid}")))
+                .flex()
+                .flex_col()
+                .flex_1()
+                .overflow_y_scroll()
+                .items_center()
+                .p(px(24.0))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(820.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.0))
+                        .child(posts_col)
+                        .when(is_admin, |view| view.child(composer_card)),
+                ),
+        )
+        .into_any_element()
+}
+
+// ============================================================================
+// 3. COMMUNITIES — 2-Column Split-Pane (`render_communities_sidebar` + `render_community_detail`)
+// ============================================================================
+
+pub fn render_communities_view(
+    app: &WaGpuiApp,
+    pal: Palette,
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let view = div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .size_full()
+        .bg(pal.bg_app)
+        .child(render_communities_sidebar(app, pal, cx))
+        .child(render_community_detail(app, pal, cx))
+        .into_any_element();
+    canvas_fx::fade_in_panel(
+        "communities_view_anim",
+        view,
+        140,
+        app.settings.reduced_motion,
     )
 }
 
-pub fn view_community_detail<'a>(
+fn render_communities_sidebar(
+    app: &WaGpuiApp,
     pal: Palette,
-    community: Option<&'a CommunityItem>,
-    fetched_subgroups: &'a [CommunitySubgroupItem],
-    new_community_name: &'a str,
-    subgroup_name_draft: &'a str,
-    link_group_jid_draft: &'a str,
-) -> Element<'a, UiMsg> {
-    let Some(comm) = community else {
-        let create_card = card(
-            pal,
-            "Create a new Community",
-            column![
-                text("Bring related groups together under one announcement channel and member directory.")
-                    .size(12)
-                    .color(pal.text_muted),
-                row![
-                    text_input("Community name (e.g. Engineering Org)", new_community_name)
-                        .on_input(UiMsg::NewCommunityNameChanged)
-                        .on_submit(UiMsg::CreateCommunity)
-                        .padding(9)
-                        .width(Length::Fill)
-                        .style(move |_t, s| input_style(pal, s)),
-                    button(text("Create Community").size(12).color(pal.on_accent))
-                        .padding([9, 16])
-                        .style(move |_t, s| primary_btn(pal, s))
-                        .on_press(UiMsg::CreateCommunity),
-                ]
-                .spacing(8),
-                button(text("Refresh communities").size(12).color(pal.accent))
-                    .padding([6, 12])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::RefreshCommunities),
-            ]
-            .spacing(10),
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let mut list = div()
+        .id("comm_sidebar_scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .overflow_y_scroll()
+        .px(px(10.0))
+        .py(px(6.0))
+        .gap(px(6.0));
+
+    if let Some(err) = &app.communities_error {
+        list = list.child(
+            div()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(pal.bg_card_inner)
+                .text_size(px(12.0))
+                .text_color(pal.danger)
+                .child(err.clone()),
         );
-        return pane_shell(
+    }
+
+    if app.communities.is_empty() {
+        list =
+            list.child(
+                div()
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .text_color(pal.text_primary)
+                            .child("No Communities found"),
+                    )
+                    .child(div().text_size(px(12.0)).text_color(pal.text_muted).child(
+                        "Communities you belong to and their linked subgroups appear here.",
+                    )),
+            );
+    } else {
+        let communities = gpui::uniform_list(
+            "community_cards",
+            app.communities.len(),
+            cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+                let mut out = Vec::with_capacity(range.len());
+                let mut visible = Vec::new();
+                for ix in range {
+                    let Some(comm) = app.communities.get(ix) else {
+                        continue;
+                    };
+                    visible.push(comm.jid.clone());
+                    visible.extend(comm.subgroups.iter().take(3).map(|(jid, _)| jid.clone()));
+                    let active = app.selected_community_jid.as_deref() == Some(comm.jid.as_str());
+                    let cjid_sel = comm.jid.clone();
+                    let cjid_view = comm.jid.clone();
+                    let mut block = div().flex().flex_col().h(px(272.)).gap(px(2.0)).child(
+                        div()
+                            .id(SharedString::from(format!("comm_hdr_{ix}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .px(px(10.0))
+                            .py(px(9.0))
+                            .rounded(px(10.0))
+                            .bg(if active { pal.bg_hover } else { pal.bg_list })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(if active { pal.bg_hover } else { pal.bg_chrome }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_community(cjid_sel.clone(), cx);
+                            }))
+                            .child(avatar_circle(app, &comm.jid, &comm.name, 42., pal))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(14.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .truncate()
+                                    .child(comm.name.clone()),
+                            ),
+                    );
+
+                    for (sg_ix, (sg_jid, sg_name)) in comm.subgroups.iter().take(3).enumerate() {
+                        let sg_open = Jid::new(sg_jid.clone());
+                        let chat = app.chats.iter().find(|c| c.jid.as_str() == sg_jid);
+                        let preview = if app.privacy_blur.enabled && app.privacy_blur.blur_previews
+                        {
+                            String::new()
+                        } else {
+                            chat.map(|c| {
+                                formatting::strip_mention_markers(&c.last_preview)
+                                    .replace(['\r', '\n'], " ")
+                            })
+                            .unwrap_or_default()
+                        };
+                        block = block.child(
+                            div()
+                                .id(SharedString::from(format!("comm_sg_{ix}_{sg_ix}")))
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(pal.bg_hover))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.active_tab = SidebarTab::Chats;
+                                    this.select_chat(sg_open.clone(), window, cx);
+                                }))
+                                .child(visible_avatar(app, sg_jid, 32., pal, cx))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .text_color(pal.text_primary)
+                                                .truncate()
+                                                .child(if sg_name.contains("@g.us") {
+                                                    "Group".into()
+                                                } else {
+                                                    sg_name.clone()
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(pal.text_muted)
+                                                .truncate()
+                                                .whitespace_nowrap()
+                                                .child(preview),
+                                        ),
+                                )
+                                .when_some(chat, |d, c| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .items_end()
+                                            .gap(px(4.))
+                                            .text_size(px(11.))
+                                            .text_color(pal.text_muted)
+                                            .when(c.last_ts > 0, |d| {
+                                                d.child(formatting::format_chat_list_time(
+                                                    c.last_ts,
+                                                ))
+                                            })
+                                            .when(c.unread > 0, |d| {
+                                                d.child(
+                                                    div()
+                                                        .px(px(6.))
+                                                        .rounded_full()
+                                                        .bg(pal.accent)
+                                                        .text_color(pal.on_accent)
+                                                        .child(c.unread.to_string()),
+                                                )
+                                            }),
+                                    )
+                                }),
+                        );
+                    }
+
+                    block = block
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("comm_all_{ix}")))
+                                .px(px(14.0))
+                                .py(px(5.0))
+                                .text_size(px(12.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(pal.accent)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_community(cjid_view.clone(), cx);
+                                }))
+                                .child("View all"),
+                        )
+                        .child(
+                            div()
+                                .h(px(1.0))
+                                .w_full()
+                                .my(px(4.0))
+                                .bg(pal.border_hairline),
+                        );
+                    out.push(block);
+                }
+                app.queue_visible_avatars(visible, cx);
+                out
+            }),
+        )
+        .flex_1()
+        .w_full();
+        list = list.child(communities);
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .w(px(app.settings.sidebar_width as f32))
+        .flex_shrink_0()
+        .h_full()
+        .bg(pal.bg_list)
+        .border_r_1()
+        .border_color(pal.border_hairline)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(16.0))
+                .py(px(14.0))
+                .border_b_1()
+                .border_color(pal.border_hairline)
+                .child(
+                    div()
+                        .text_size(px(22.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(pal.text_primary)
+                        .child("Communities"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.0))
+                        .child(subtle_btn(
+                            "comm_new_sel",
+                            if app.community_create {
+                                "Cancel"
+                            } else {
+                                "+ New"
+                            },
+                            pal,
+                            cx.listener(|this, _, _, cx| {
+                                this.selected_community_jid = None;
+                                this.community_create = !this.community_create;
+                                this.eco_input_a.update(cx, |i, cx| i.clear(cx));
+                                this.eco_input_b.update(cx, |i, cx| i.clear(cx));
+                                cx.notify();
+                            }),
+                        ))
+                        .child(subtle_btn(
+                            "comm_refresh",
+                            "Refresh",
+                            pal,
+                            cx.listener(|this, _, _, _| {
+                                this.send_cmd(WaCommand::FetchCommunities);
+                            }),
+                        )),
+                ),
+        )
+        .child(list)
+        .into_any_element()
+}
+
+fn render_community_detail(
+    app: &WaGpuiApp,
+    pal: Palette,
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    if !app.community_create && app.selected_community_jid.is_none() {
+        return div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .bg(pal.bg_app)
+            .child(
+                svg()
+                    .path("icons/communities.svg")
+                    .size(px(52.))
+                    .text_color(pal.accent),
+            )
+            .child(
+                div()
+                    .text_size(px(23.))
+                    .text_color(pal.text_primary)
+                    .child("Communities"),
+            )
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .text_color(pal.text_muted)
+                    .child("Choose a community to see its groups and announcements."),
+            )
+            .into_any_element();
+    }
+    let Some(comm) = app
+        .selected_community_jid
+        .as_deref()
+        .and_then(|jid| app.communities.iter().find(|c| c.jid == jid))
+    else {
+        return detail_pane_shell(
+            "icons/communities.svg",
+            "Communities",
+            "Bring related groups together under one announcement channel",
+            detail_card(
+                "Create a new Community",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(pal.text_muted)
+                            .child("Enter a community name and optional description to create an umbrella community."),
+                    )
+                    .child(input_wrap(app.eco_input_a.clone(), pal))
+                    .child(input_wrap(app.eco_input_b.clone(), pal))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(primary_btn(
+                                "comm_create",
+                                "Create Community",
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    let name = this.eco_input_a.read(cx).value().trim().to_string();
+                                    let desc = this.eco_input_b.read(cx).value().trim().to_string();
+                                    if !name.is_empty() {
+                                        this.send_cmd(WaCommand::CreateCommunity {
+                                            name,
+                                            description: (!desc.is_empty()).then_some(desc),
+                                        });
+                                    }
+                                }),
+                            ))
+                            .child(subtle_btn(
+                                "comm_sync_now",
+                                "Refresh communities",
+                                pal,
+                                cx.listener(|this, _, _, _| {
+                                    this.send_cmd(WaCommand::FetchCommunities);
+                                }),
+                            )),
+                    ),
+                pal,
+            ),
             pal,
-            icons::COMMUNITIES,
-            "WhatsApp Communities",
-            "Create communities or select one on the left to open linked subgroups",
-            create_card,
         );
     };
 
-    let mut sub_col = column![].spacing(8);
-    if comm.subgroups.is_empty() {
-        sub_col = sub_col.push(
-            text("No linked subgroups returned for this community.")
-                .size(13)
-                .color(pal.text_muted),
+    let cjid = comm.jid.clone();
+    let j_sub = cjid.clone();
+    let j_sug = cjid.clone();
+    let j_stat = cjid.clone();
+    let j_csub = cjid.clone();
+    let j_link = cjid.clone();
+    let j_unlink = cjid.clone();
+    let j_join = cjid.clone();
+    let j_rmp = cjid.clone();
+    let j_own = cjid.clone();
+    let j_deact = cjid.clone();
+
+    let mut sg_col = div().flex().flex_col().gap(px(8.0));
+    if let Some((per_sg, total_mem)) = app.community_linked_stats.get(&cjid) {
+        sg_col = sg_col.child(info_row(
+            "Linked stats",
+            &format!(
+                "{total_mem} total member(s) across {} subgroup(s)",
+                per_sg.len()
+            ),
+            pal,
+        ));
+    }
+    if app.community_subgroups.is_empty() {
+        sg_col = sg_col.child(
+            div()
+                .text_size(px(12.5))
+                .text_color(pal.text_muted)
+                .child("Click Fetch Subgroups to load linked groups for this community."),
         );
     } else {
-        for (sg_jid, sg_name) in &comm.subgroups {
-            let c_unlink = comm.jid.clone();
-            let g_unlink = sg_jid.clone();
-            sub_col = sub_col.push(
-                row![
-                    button(
-                        row![
-                            icons::icon(icons::CHATS, 16.0, pal.accent),
-                            text(sg_name)
-                                .size(14)
-                                .shaping(text::Shaping::Advanced)
-                                .color(pal.text_primary),
-                            horizontal_space(),
-                            text("Open chat").size(12).color(pal.accent),
-                        ]
-                        .align_y(Alignment::Center)
-                        .spacing(10),
-                    )
-                    .width(Length::Fill)
-                    .padding([10, 12])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::SelectChat(Jid::new(sg_jid.clone()))),
-                    button(text("Unlink").size(11).color(pal.danger))
-                        .padding([10, 10])
-                        .style(move |_t, s| subtle_btn(pal, s))
-                        .on_press(UiMsg::UnlinkCommunitySubgroup(c_unlink, g_unlink)),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(6),
-            );
-        }
+        let height = app.community_subgroups.len().min(7) as f32 * 56.;
+        let groups = gpui::uniform_list(
+            "linked_groups",
+            app.community_subgroups.len(),
+            cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+                let mut out = Vec::with_capacity(range.len());
+                let mut visible = Vec::new();
+                for ix in range {
+                    let Some(sg) = app.community_subgroups.get(ix) else {
+                        continue;
+                    };
+                    visible.push(sg.jid.clone());
+                    let sg_open = Jid::new(sg.jid.clone());
+                    out.push(
+                        div()
+                            .id(SharedString::from(format!("cdet_sg_{ix}")))
+                            .flex()
+                            .items_center()
+                            .h(px(56.))
+                            .gap(px(10.))
+                            .child(avatar_circle(app, &sg.jid, &sg.subject, 34., pal))
+                            .justify_between()
+                            .px(px(12.0))
+                            .py(px(9.0))
+                            .rounded(px(8.0))
+                            .bg(pal.bg_card_inner)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.bg_hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.active_tab = SidebarTab::Chats;
+                                this.select_chat(sg_open.clone(), window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.5))
+                                    .text_color(pal.text_primary)
+                                    .child(if sg.is_default_announcement {
+                                        "Announcements".into()
+                                    } else {
+                                        sg.subject.clone()
+                                    }),
+                            )
+                            .child(
+                                div().text_size(px(11.5)).text_color(pal.text_muted).child(
+                                    sg.participant_count
+                                        .map(|n| format!("{n} members"))
+                                        .unwrap_or_else(|| "Open".to_string()),
+                                ),
+                            ),
+                    );
+                }
+                app.queue_visible_avatars(visible, cx);
+                out
+            }),
+        )
+        .w_full()
+        .h(px(height))
+        .flex_shrink_0();
+        sg_col = sg_col.child(groups);
     }
 
-    let c_sub = comm.jid.clone();
-    let c_link = comm.jid.clone();
-    let c_deact = comm.jid.clone();
-    let admin_card = card(
+    let admin_card = detail_card(
+        "Subgroups, Suggestions & Ownership Controls",
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(input_wrap(app.eco_input_a.clone(), pal))
+                    .child(input_wrap(app.eco_input_b.clone(), pal)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(primary_btn(
+                        "cdet_fetch_sg",
+                        "Fetch Subgroups",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::FetchCommunitySubgroups {
+                                community_jid: j_sub.clone(),
+                            });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "cdet_sug",
+                        "Suggestions",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::FetchCommunitySubgroupSuggestions {
+                                community_jid: j_sug.clone(),
+                            });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "cdet_stat",
+                        "Linked Stats",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::FetchCommunityLinkedStats {
+                                community_jid: j_stat.clone(),
+                            });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "cdet_csub",
+                        "Create Subgroup",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            let name = this.eco_input_a.read(cx).value().trim().to_string();
+                            let participant_phones: Vec<String> = this
+                                .eco_input_b
+                                .read(cx)
+                                .value()
+                                .split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if !name.is_empty() {
+                                this.send_cmd(WaCommand::CreateCommunitySubgroup {
+                                    community_jid: j_csub.clone(),
+                                    name,
+                                    participant_phones,
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "cdet_link",
+                        "Link Group",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            let group_jid = this.eco_input_a.read(cx).value().trim().to_string();
+                            if !group_jid.is_empty() {
+                                this.send_cmd(WaCommand::LinkSubgroupToCommunity {
+                                    community_jid: j_link.clone(),
+                                    group_jid,
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "cdet_unlink",
+                        "Unlink Group",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            let group_jid = this.eco_input_a.read(cx).value().trim().to_string();
+                            if !group_jid.is_empty() {
+                                this.send_cmd(WaCommand::UnlinkSubgroupFromCommunity {
+                                    community_jid: j_unlink.clone(),
+                                    group_jid,
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "cdet_join",
+                        "Join Subgroup",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            let subgroup_jid = this.eco_input_a.read(cx).value().trim().to_string();
+                            if !subgroup_jid.is_empty() {
+                                this.send_cmd(WaCommand::JoinCommunitySubgroup {
+                                    community_jid: j_join.clone(),
+                                    subgroup_jid,
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "cdet_rmp",
+                        "Remove Members",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            let participant_jids: Vec<String> = this
+                                .eco_input_b
+                                .read(cx)
+                                .value()
+                                .split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if !participant_jids.is_empty() {
+                                this.send_cmd(WaCommand::RemoveCommunityParticipants {
+                                    community_jid: j_rmp.clone(),
+                                    participant_jids,
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "cdet_own",
+                        "Transfer Owner",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            let new_owner_jid =
+                                this.eco_input_a.read(cx).value().trim().to_string();
+                            if !new_owner_jid.is_empty() {
+                                this.send_cmd(WaCommand::TransferCommunityOwnership {
+                                    community_jid: j_own.clone(),
+                                    new_owner_jid,
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_danger_btn(
+                        "cdet_deact",
+                        "Deactivate",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::DeactivateCommunity {
+                                community_jid: j_deact.clone(),
+                            });
+                        }),
+                    )),
+            ),
         pal,
-        "Community admin",
-        column![
-            button(text("Load all community subgroups").size(12).color(pal.accent))
-                .padding([7, 12])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::FetchCommunitySubgroups(comm.jid.clone())),
-            row![
-                text_input("New subgroup name...", subgroup_name_draft)
-                    .on_input(UiMsg::SubgroupNameDraftChanged)
-                    .on_submit(UiMsg::CreateCommunitySubgroup(c_sub.clone()))
-                    .padding(8)
-                    .style(move |_t, s| input_style(pal, s)),
-                button(text("+ Subgroup").size(12).color(pal.on_accent))
-                    .padding([8, 12])
-                    .style(move |_t, s| primary_btn(pal, s))
-                    .on_press(UiMsg::CreateCommunitySubgroup(c_sub)),
-            ]
-            .spacing(8),
-            row![
-                text_input("Existing group JID (...g.us)...", link_group_jid_draft)
-                    .on_input(UiMsg::LinkGroupJidDraftChanged)
-                    .on_submit(UiMsg::LinkCommunitySubgroup(c_link.clone()))
-                    .padding(8)
-                    .style(move |_t, s| input_style(pal, s)),
-                button(text("Link group").size(12).color(pal.accent))
-                    .padding([8, 12])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::LinkCommunitySubgroup(c_link)),
-            ]
-            .spacing(8),
-            button(text("Deactivate community").size(12).color(pal.danger))
-                .padding([7, 14])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::DeactivateCommunity(c_deact)),
-        ]
-        .spacing(8),
-    );
-    let c_stats = comm.jid.clone();
-    let c_rem = comm.jid.clone();
-    sub_col = sub_col.push(
-        row![
-            button(text("Sync member counts").size(11).color(pal.accent))
-                .padding([6, 12])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::FetchCommunityLinkedStats(c_stats)),
-            button(text("Remove member (link JID/phone)").size(11).color(pal.danger))
-                .padding([6, 12])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::RemoveCommunityMember(c_rem)),
-        ]
-        .spacing(8),
     );
 
-    if !fetched_subgroups.is_empty() {
-        sub_col = sub_col.push(
-            text(format!("Available subgroups ({})", fetched_subgroups.len()))
-                .size(12)
-                .color(pal.accent),
-        );
-        for sg in fetched_subgroups {
-            let cj = comm.jid.clone();
-            let sj = sg.jid.clone();
-            let sg_label = match sg.participant_count {
-                Some(cnt) => format!("{} ({cnt} members)", sg.subject),
-                None => sg.subject.clone(),
-            };
-            sub_col = sub_col.push(
-                row![
-                    text(sg_label)
-                        .size(13)
-                        .shaping(text::Shaping::Advanced)
-                        .color(pal.text_primary),
-                    horizontal_space(),
-                    button(text("Join").size(11).color(pal.on_accent))
-                        .padding([5, 10])
-                        .style(move |_t, s| primary_btn(pal, s))
-                        .on_press(UiMsg::JoinCommunitySubgroup(cj, sj)),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(8),
-            );
-        }
-    }
-
-    pane_shell(
-        pal,
-        icons::COMMUNITIES,
+    detail_pane_shell(
+        "icons/communities.svg",
         &comm.name,
-        "Community overview & linked subgroups",
-        column![
-            card(pal, "Groups in this community", sub_col),
-            admin_card,
-        ]
-        .spacing(14),
+        &comm.description,
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(detail_card("Linked Subgroups", sg_col, pal))
+            .when(app.community_admin(&comm.jid), |d| d.child(admin_card)),
+        pal,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn view_business_suite<'a>(
-    pal: Palette,
-    account_kind: &'a AccountKind,
-    labels: &'a [BusinessLabel],
-    chat_labels: &'a HashMap<String, Vec<String>>,
-    label_name_draft: &'a str,
-    label_color_draft: i32,
-    quick_replies: &'a [QuickReply],
-    qr_shortcut_draft: &'a str,
-    qr_message_draft: &'a str,
-    catalog: &'a [CatalogProduct],
-    collections: &'a [CatalogCollection],
-    order_id_draft: &'a str,
-    order_token_draft: &'a str,
-    loaded_order: Option<&'a OrderSummary>,
-    media_handles: &'a HashMap<PathBuf, image::Handle>,
-    biz_desc_draft: &'a str,
-    biz_addr_draft: &'a str,
-    biz_email_draft: &'a str,
-    biz_web_draft: &'a str,
-    biz_cover_id_draft: &'a str,
-    biz_cover_token_draft: &'a str,
-    cart: &'a [crate::types::CartItem],
-    biz_categories: &'a [crate::types::BusinessCategoryItem],
-    biz_cat_query_draft: &'a str,
-    biz_short_links: &'a [(String, String)],
-    biz_ai_autoreply_enabled: bool,
-    extras: BusinessSuiteExtras<'a>,
-) -> Element<'a, UiMsg> {
-    let color_dots = row((0..6).map(|idx| {
-        let c = label_color(idx);
-        let active = idx == label_color_draft;
-        button(text(" ").size(10))
-            .width(Length::Fixed(22.0))
-            .height(Length::Fixed(22.0))
-            .style(move |_t, _s| button::Style {
-                background: Some(Background::Color(c)),
-                border: Border {
-                    color: if active { pal.text_primary } else { Color::TRANSPARENT },
-                    width: if active { 2.0 } else { 0.0 },
-                    radius: 11.0.into(),
-                },
-                ..Default::default()
-            })
-            .on_press(UiMsg::LabelColorChanged(idx))
-            .into()
-    }))
-    .spacing(6);
+// ============================================================================
+// 4. BUSINESS SUITE — 2-Column Split-Pane (Clean Navigation + GitHub Cards + CRM/Team)
+// ============================================================================
 
-    let mut labels_list = column![].spacing(6);
-    if labels.is_empty() {
-        labels_list = labels_list.push(
-            text("No labels yet. Create labels like New Customer or Pending Payment to organize chats.")
-                .size(12)
-                .color(pal.text_muted),
+pub fn render_business_suite_view(
+    app: &WaGpuiApp,
+    pal: Palette,
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let nav_sections: &[(BusinessSubTab, &str, &str, &str)] = &[
+        (
+            BusinessSubTab::Overview,
+            "Profile, Hours & Compliance",
+            "Address autocomplete, schedule, short links",
+            "icons/business.svg",
+        ),
+        (
+            BusinessSubTab::Catalog,
+            "Catalog, Collections & Orders",
+            "Products, cart refresh, order lookup",
+            "icons/catalogue.svg",
+        ),
+        (
+            BusinessSubTab::Automation,
+            "Away, Greeting & AI Modes",
+            "Auto-reply schedule, audience, dynamic AI",
+            "icons/sparkles.svg",
+        ),
+        (
+            BusinessSubTab::LabelsAndReplies,
+            "Labels & Quick Replies",
+            "Synced color labels & /shortcut replies",
+            "icons/label_tag.svg",
+        ),
+        (
+            BusinessSubTab::CrmAndTeam,
+            "CRM & Multi-Agent Team",
+            "Customer profiles, custom fields & invites",
+            "icons/communities.svg",
+        ),
+    ];
+
+    let mut nav_list = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .px(px(10.0))
+        .py(px(8.0))
+        .gap(px(4.0));
+    for &(sub, title, desc, icon_path) in nav_sections {
+        let active = app.business_sub_tab == sub;
+        nav_list = nav_list.child(
+            div()
+                .id(SharedString::from(format!("biz_nav_{:?}", sub)))
+                .flex()
+                .items_center()
+                .gap(px(14.0))
+                .px(px(12.0))
+                .py(px(11.0))
+                .rounded(px(10.0))
+                .bg(if active { pal.bg_hover } else { pal.bg_list })
+                .cursor_pointer()
+                .hover(|s| s.bg(if active { pal.bg_hover } else { pal.bg_chrome }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.business_sub_tab = sub;
+                    cx.notify();
+                }))
+                .child(svg().path(icon_path).size(px(19.0)).text_color(if active {
+                    pal.accent
+                } else {
+                    pal.text_muted
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .overflow_hidden()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(if active {
+                                    gpui::FontWeight::MEDIUM
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(pal.text_primary)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(pal.text_muted)
+                                .truncate()
+                                .child(desc),
+                        ),
+                ),
+        );
+    }
+
+    let sidebar = div()
+        .flex()
+        .flex_col()
+        .w(px(340.0))
+        .h_full()
+        .bg(pal.bg_list)
+        .border_r_1()
+        .border_color(pal.border_hairline)
+        .child(
+            div()
+                .px(px(16.0))
+                .py(px(14.0))
+                .border_b_1()
+                .border_color(pal.border_hairline)
+                .child(
+                    div()
+                        .text_size(px(22.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(pal.text_primary)
+                        .child("Business tools"),
+                ),
+        )
+        .child(nav_list);
+
+    let (det_icon, det_title, det_sub, det_body) = match app.business_sub_tab {
+        BusinessSubTab::Overview => (
+            "icons/business.svg",
+            "Profile, Hours & Compliance",
+            "Business address autocomplete, working hours, categories & short links",
+            render_biz_overview(app, pal, cx),
+        ),
+        BusinessSubTab::Catalog => (
+            "icons/catalogue.svg",
+            "Catalog, Collections & Orders",
+            "Manage products, collections, cart & order records",
+            render_biz_catalog(app, pal, cx),
+        ),
+        BusinessSubTab::Automation => (
+            "icons/sparkles.svg",
+            "Away, Greeting & Dynamic AI Modes",
+            "Companion auto-reply schedule, recipient targeting & Business AI modes",
+            render_biz_automation(app, pal, cx),
+        ),
+        BusinessSubTab::LabelsAndReplies => (
+            "icons/label_tag.svg",
+            "Labels & Quick Replies",
+            "Color-coded chat labels & /shortcut composer replies",
+            render_biz_labels_replies(app, pal, cx),
+        ),
+        BusinessSubTab::CrmAndTeam => (
+            "icons/communities.svg",
+            "CRM & Multi-Agent Team",
+            "Customer records, custom fields & multi-agent invitations",
+            render_biz_crm_team(app, pal, cx),
+        ),
+    };
+
+    let view = div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .size_full()
+        .bg(pal.bg_app)
+        .child(sidebar)
+        .child(detail_pane_shell(
+            det_icon, det_title, det_sub, det_body, pal,
+        ))
+        .into_any_element();
+
+    canvas_fx::fade_in_panel("biz_suite_anim", view, 140, app.settings.reduced_motion)
+}
+
+fn render_biz_overview(app: &WaGpuiApp, pal: Palette, cx: &mut Context<WaGpuiApp>) -> AnyElement {
+    let own_jid = app.own_jid.clone().unwrap_or_default();
+    let own_url = own_jid.clone();
+    let own_comp = own_jid.clone();
+    let own_short = own_jid.clone();
+
+    let mut col = div().flex().flex_col().gap(px(16.0)).child(detail_card(
+        "Business Profile, Address Autocomplete & Hours",
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(input_wrap(app.biz_address_input.clone(), pal))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(input_wrap(app.eco_input_a.clone(), pal))
+                    .child(input_wrap(app.eco_input_b.clone(), pal)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(primary_btn(
+                        "biz_addr_ac",
+                        "Autocomplete Address",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            let q = this.biz_address_input.read(cx).value().to_string();
+                            this.send_cmd(WaCommand::FetchBusinessAddressAutocomplete { query: q });
+                        }),
+                    ))
+                    .child(primary_btn(
+                        "biz_save_prof",
+                        "Save Business Profile",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            let addr = this.biz_address_input.read(cx).value().trim().to_string();
+                            let desc = this.eco_input_a.read(cx).value().trim().to_string();
+                            let email = this.eco_input_b.read(cx).value().trim().to_string();
+                            this.send_cmd(WaCommand::UpdateBusinessProfile {
+                                description: (!desc.is_empty()).then_some(desc),
+                                address: (!addr.is_empty()).then_some(addr),
+                                email: (!email.is_empty()).then_some(email),
+                                websites: Vec::new(),
+                                categories: None,
+                                hours_note: None,
+                                hours_open_mins: Some(9 * 60),
+                                hours_close_mins: Some(18 * 60),
+                                hours_24h: false,
+                                latitude: None,
+                                longitude: None,
+                            });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "biz_save_sched",
+                        "Save Mon–Fri Hours",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            let note = this.eco_input_b.read(cx).value().trim().to_string();
+                            this.send_cmd(WaCommand::UpdateBusinessSchedule {
+                                days_enabled: [true, true, true, true, true, false, false],
+                                open_mins: 9 * 60,
+                                close_mins: 18 * 60,
+                                open_24h: false,
+                                note: (!note.is_empty()).then_some(note),
+                            });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "biz_cats",
+                        "Search Categories",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            let query = this.eco_input_a.read(cx).value().trim().to_string();
+                            this.send_cmd(WaCommand::FetchBusinessCategories { query });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "biz_short_links",
+                        "Short Links",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::FetchBusinessShortLinks {
+                                business_jid: own_short.clone(),
+                            });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "biz_custom_url",
+                        "Custom wa.me URL",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::FetchBusinessCustomUrl {
+                                business_jid: own_url.clone(),
+                            });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "biz_price_tiers",
+                        "Price Tiers",
+                        pal,
+                        cx.listener(|this, _, _, _| {
+                            this.send_cmd(WaCommand::FetchBusinessPriceTiers);
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "biz_set_cover",
+                        "Set Cover Photo",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            let id = this.eco_input_a.read(cx).value().trim().to_string();
+                            let token = this.eco_input_b.read(cx).value().trim().to_string();
+                            if !id.is_empty() {
+                                this.send_cmd(WaCommand::SetBusinessCoverPhoto {
+                                    id,
+                                    token,
+                                    timestamp: crate::ui::app::now_secs(),
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_danger_btn(
+                        "biz_rm_cover",
+                        "Remove Cover",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            let id = this.eco_input_a.read(cx).value().trim().to_string();
+                            if !id.is_empty() {
+                                this.send_cmd(WaCommand::RemoveBusinessCoverPhoto { id });
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "biz_compliance",
+                        "Sync Compliance",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::FetchBusinessCompliance {
+                                business_jid: own_comp.clone(),
+                            });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "biz_set_compliance",
+                        "Save Compliance",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            let entity_name = this.eco_input_a.read(cx).value().trim().to_string();
+                            let entity_type = this.eco_input_b.read(cx).value().trim().to_string();
+                            if !entity_name.is_empty() {
+                                this.send_cmd(WaCommand::SetBusinessMerchantCompliance {
+                                    entity_name,
+                                    entity_type: if entity_type.is_empty() {
+                                        "PRIVATE_LIMITED".into()
+                                    } else {
+                                        entity_type
+                                    },
+                                });
+                            }
+                        }),
+                    )),
+            )
+            .when(!app.business_address_suggestions.is_empty(), |d| {
+                d.child(info_row(
+                    "Address suggestions",
+                    &app.business_address_suggestions.join(" · "),
+                    pal,
+                ))
+            })
+            .when(!app.business_custom_url.is_empty(), |d| {
+                d.child(info_row(
+                    "Custom URL",
+                    &format!("wa.me/{}", app.business_custom_url),
+                    pal,
+                ))
+            })
+            .when(!app.business_compliance_text.is_empty(), |d| {
+                d.child(info_row("Compliance", &app.business_compliance_text, pal))
+            })
+            .when(!app.business_price_tiers.is_empty(), |d| {
+                d.child(info_row(
+                    "Price tiers",
+                    &app.business_price_tiers.join(", "),
+                    pal,
+                ))
+            }),
+        pal,
+    ));
+
+    if !app.business_categories.is_empty() {
+        let mut row = div().flex().flex_wrap().gap(px(6.0));
+        for cat in &app.business_categories {
+            row = row.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(8.0))
+                    .bg(pal.bg_card_inner)
+                    .text_size(px(12.0))
+                    .text_color(pal.text_primary)
+                    .child(format!("{} ({})", cat.name, cat.id)),
+            );
+        }
+        col = col.child(detail_card("Business Categories", row, pal));
+    }
+    if !app.business_short_links.is_empty() {
+        let mut sl = div().flex().flex_col().gap(px(6.0));
+        for (url, msg) in &app.business_short_links {
+            sl = sl.child(info_row(url, msg, pal));
+        }
+        col = col.child(detail_card("Short Links", sl, pal));
+    }
+    col.into_any_element()
+}
+
+fn render_biz_catalog(app: &WaGpuiApp, pal: Palette, cx: &mut Context<WaGpuiApp>) -> AnyElement {
+    let own_jid = app.own_jid.clone().unwrap_or_default();
+    let own_col = own_jid.clone();
+    let own_ord = own_jid.clone();
+    let own_crt = own_jid.clone();
+    let own_cart = own_jid.clone();
+
+    let mut col = div().flex().flex_col().gap(px(16.0)).child(detail_card(
+        "Catalog, Cart & Order Management",
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(input_wrap(app.eco_input_a.clone(), pal))
+                    .child(input_wrap(app.eco_input_b.clone(), pal)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(primary_btn(
+                        "cat_fetch",
+                        "Load Catalog",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::FetchCatalog {
+                                business_jid: own_jid.clone(),
+                            });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "cat_collections",
+                        "Collections",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::FetchCollections {
+                                business_jid: own_col.clone(),
+                            });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "cat_upsert",
+                        "Add / Edit Product",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            let name = this.eco_input_a.read(cx).value().trim().to_string();
+                            let price_text = this.eco_input_b.read(cx).value().trim().to_string();
+                            if !name.is_empty() {
+                                this.send_cmd(WaCommand::UpsertBusinessCatalogProduct {
+                                    id: None,
+                                    name,
+                                    description: String::new(),
+                                    price_text: if price_text.is_empty() {
+                                        "0.00".into()
+                                    } else {
+                                        price_text
+                                    },
+                                    currency: "USD".into(),
+                                    url: String::new(),
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "cat_fetch_order",
+                        "Fetch Order",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            let order_id = this.eco_input_a.read(cx).value().trim().to_string();
+                            let token = this.eco_input_b.read(cx).value().trim().to_string();
+                            if !order_id.is_empty() {
+                                this.send_cmd(WaCommand::FetchOrder {
+                                    business_jid: own_ord.clone(),
+                                    order_id,
+                                    token,
+                                });
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "cat_create_order",
+                        "Create Order",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            let raw = this.eco_input_a.read(cx).value().trim().to_string();
+                            let products_json = if raw.is_empty() { "[]".into() } else { raw };
+                            this.send_cmd(WaCommand::CreateBusinessOrder {
+                                business_jid: own_crt.clone(),
+                                products_json,
+                            });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "cat_refresh_cart",
+                        "Refresh Cart",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            let product_ids: Vec<String> = this
+                                .catalog_products
+                                .iter()
+                                .take(10)
+                                .map(|p| p.id.clone())
+                                .collect();
+                            this.send_cmd(WaCommand::RefreshBusinessCart {
+                                business_jid: own_cart.clone(),
+                                product_ids,
+                            });
+                        }),
+                    )),
+            ),
+        pal,
+    ));
+
+    if let Some(ord) = &app.loaded_order {
+        col = col.child(detail_card(
+            "Loaded Order",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(info_row("Order ID", &ord.order_id, pal))
+                .child(info_row("Total", &ord.total_display, pal))
+                .child(info_row("Items", &format!("{}", ord.items.len()), pal)),
+            pal,
+        ));
+    }
+
+    let mut prod_list = div().flex().flex_col().gap(px(8.0));
+    if app.catalog_products.is_empty() {
+        prod_list = prod_list.child(
+            div()
+                .text_size(px(12.5))
+                .text_color(pal.text_muted)
+                .child("No catalog products loaded yet. Click Load Catalog above."),
         );
     } else {
-        for lbl in labels {
-            let tagged_count = chat_labels
+        for (ix, prod) in app.catalog_products.iter().enumerate() {
+            let prod_send = prod.clone();
+            let prod_cart = prod.clone();
+            let prod_del_id = prod.id.clone();
+            let prod_rep_id = prod.id.clone();
+            let biz_send = app.own_jid.clone().unwrap_or_default();
+            let biz_rep = biz_send.clone();
+            let edit_name = prod.name.clone();
+            let edit_price = prod.price_display.clone();
+            prod_list = prod_list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(pal.bg_card_inner)
+                    .border_1()
+                    .border_color(pal.border_hairline)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child(prod.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(pal.text_muted)
+                                    .child(prod.price_display.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(primary_btn(
+                                SharedString::from(format!("prod_send_{ix}")),
+                                "Send to Chat",
+                                pal,
+                                cx.listener(move |this, _, _, _| {
+                                    if let Some(chat_jid) = this.selected_jid.clone() {
+                                        this.send_cmd(WaCommand::SendCatalogProduct {
+                                            local_id: MessageId::new(format!(
+                                                "cat_{}",
+                                                crate::ui::app::now_ms()
+                                            )),
+                                            chat_jid,
+                                            business_jid: biz_send.clone(),
+                                            product: prod_send.clone(),
+                                            ephemeral_secs: 0,
+                                        });
+                                    }
+                                }),
+                            ))
+                            .child(subtle_btn(
+                                SharedString::from(format!("prod_cart_{ix}")),
+                                "+ Cart",
+                                pal,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(it) = this
+                                        .cart_items
+                                        .iter_mut()
+                                        .find(|i| i.product.id == prod_cart.id)
+                                    {
+                                        it.quantity += 1;
+                                    } else {
+                                        this.cart_items.push(crate::types::CartItem {
+                                            product: prod_cart.clone(),
+                                            quantity: 1,
+                                        });
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(subtle_btn(
+                                SharedString::from(format!("prod_edit_{ix}")),
+                                "Edit",
+                                pal,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.eco_input_a
+                                        .update(cx, |i, cx| i.set_value(edit_name.clone(), cx));
+                                    this.eco_input_b
+                                        .update(cx, |i, cx| i.set_value(edit_price.clone(), cx));
+                                    this.notice_banner =
+                                        Some("Product loaded into editor inputs.".into());
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(subtle_btn(
+                                SharedString::from(format!("prod_rep_{ix}")),
+                                "Report",
+                                pal,
+                                cx.listener(move |this, _, _, _| {
+                                    this.send_cmd(WaCommand::ReportCatalogProduct {
+                                        business_jid: biz_rep.clone(),
+                                        product_id: prod_rep_id.clone(),
+                                    });
+                                }),
+                            ))
+                            .child(subtle_danger_btn(
+                                SharedString::from(format!("prod_del_{ix}")),
+                                "Delete",
+                                pal,
+                                cx.listener(move |this, _, _, _| {
+                                    this.send_cmd(WaCommand::DeleteBusinessCatalogProduct {
+                                        product_id: prod_del_id.clone(),
+                                    });
+                                }),
+                            )),
+                    ),
+            );
+        }
+    }
+    col = col.child(detail_card("Products", prod_list, pal));
+
+    if !app.cart_items.is_empty() {
+        let mut cart_col = div().flex().flex_col().gap(px(6.0));
+        for item in &app.cart_items {
+            cart_col = cart_col.child(info_row(
+                &format!("{} × {}", item.quantity, item.product.name),
+                &item.product.price_display,
+                pal,
+            ));
+        }
+        col = col.child(detail_card("Active Cart", cart_col, pal));
+    }
+
+    if !app.catalog_collections.is_empty() {
+        let mut cbox = div().flex().flex_col().gap(px(8.0));
+        for c in &app.catalog_collections {
+            let names: String = c
+                .products
+                .iter()
+                .take(5)
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            cbox = cbox.child(info_row(
+                &format!("{} ({})", c.name, c.products.len()),
+                &names,
+                pal,
+            ));
+        }
+        col = col.child(detail_card("Catalog Collections", cbox, pal));
+    }
+
+    col.into_any_element()
+}
+
+fn render_biz_automation(app: &WaGpuiApp, pal: Palette, cx: &mut Context<WaGpuiApp>) -> AnyElement {
+    let mut sched_row = div().flex().flex_wrap().gap(px(6.0));
+    for sch in [
+        AutoReplySchedule::Always,
+        AutoReplySchedule::OutsideBusinessHours,
+        AutoReplySchedule::CustomWindow {
+            start_mins: 18 * 60,
+            end_mins: 9 * 60,
+        },
+    ] {
+        sched_row = sched_row.child(choice_chip(
+            SharedString::from(format!("away_sch_{}", sch.label())),
+            sch.label(),
+            app.settings.away_schedule == sch,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                this.settings.away_schedule = sch;
+                if let Ok(j) = serde_json::to_string(&sch) {
+                    let _ = this.store.save_setting("away_schedule_json", &j);
+                }
+                cx.notify();
+            }),
+        ));
+    }
+
+    let mut aud_row = div().flex().flex_wrap().gap(px(6.0));
+    for aud in AutoReplyAudience::ALL {
+        aud_row = aud_row.child(choice_chip(
+            SharedString::from(format!("away_aud_{:?}", aud)),
+            aud.label(),
+            app.settings.away_audience == aud,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                this.settings.away_audience = aud;
+                if let Ok(j) = serde_json::to_string(&aud) {
+                    let _ = this.store.save_setting("away_audience_json", &j);
+                }
+                cx.notify();
+            }),
+        ));
+    }
+
+    let mut col = div().flex().flex_col().gap(px(16.0)).child(detail_card(
+        "Away & Greeting Auto-Reply Engine",
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(toggle_switch_row(
+                "biz_away_sw",
+                "Away Message",
+                "Automatically reply to incoming messages when you are unavailable.",
+                app.settings.away_message_enabled,
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.away_message_enabled = !this.settings.away_message_enabled;
+                    let _ = this.store.save_setting(
+                        "away_message_enabled",
+                        if this.settings.away_message_enabled {
+                            "1"
+                        } else {
+                            "0"
+                        },
+                    );
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_switch_row(
+                "biz_greet_sw",
+                "Greeting Message",
+                "Automatically greet new customers on first contact.",
+                app.settings.greeting_message_enabled,
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.greeting_message_enabled =
+                        !this.settings.greeting_message_enabled;
+                    let _ = this.store.save_setting(
+                        "greeting_message_enabled",
+                        if this.settings.greeting_message_enabled {
+                            "1"
+                        } else {
+                            "0"
+                        },
+                    );
+                    cx.notify();
+                }),
+            ))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(pal.text_muted)
+                    .child("Schedule"),
+            )
+            .child(sched_row)
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(pal.text_muted)
+                    .child("Recipients"),
+            )
+            .child(aud_row),
+        pal,
+    ));
+
+    if !app.ai_modes.is_empty() {
+        let mut mbox = div().flex().flex_col().gap(px(8.0));
+        for mode in &app.ai_modes {
+            mbox = mbox.child(info_row(
+                &format!("{} ({})", mode.title, mode.mode_id),
+                &mode.subtitle,
+                pal,
+            ));
+        }
+        col = col.child(detail_card("Dynamic Business AI Modes", mbox, pal));
+    }
+
+    col.into_any_element()
+}
+
+fn render_biz_labels_replies(
+    app: &WaGpuiApp,
+    pal: Palette,
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let mut color_dots = div().flex().items_center().gap(px(6.0));
+    for idx in 0..6i32 {
+        let active = app.label_color_draft == idx;
+        color_dots = color_dots.child(
+            div()
+                .id(SharedString::from(format!("lbl_col_{idx}")))
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded_full()
+                .bg(label_color(idx))
+                .border_2()
+                .border_color(if active {
+                    pal.text_primary
+                } else {
+                    pal.bg_list
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.label_color_draft = idx;
+                    cx.notify();
+                })),
+        );
+    }
+
+    let mut labels_list = div().flex().flex_col().gap(px(6.0));
+    if app.labels.is_empty() {
+        labels_list = labels_list.child(
+            div()
+                .text_size(px(12.5))
+                .text_color(pal.text_muted)
+                .child("No labels yet. Create labels like New Customer or Pending Payment."),
+        );
+    } else {
+        for (ix, lbl) in app.labels.iter().enumerate() {
+            let tagged_count = app
+                .chat_labels
                 .values()
-                .filter(|v| v.iter().any(|id| id == &lbl.id))
+                .filter(|v| v.contains(&lbl.id))
                 .count();
             let id_filter = lbl.id.clone();
+            let id_edit = lbl.id.clone();
             let id_del = lbl.id.clone();
-            labels_list = labels_list.push(
-                container(
-                    row![
-                        icons::icon(icons::LABEL_TAG, 15.0, label_color(lbl.color)),
-                        text(&lbl.name).size(13).color(pal.text_primary),
-                        text(format!("({tagged_count} chats)")).size(11).color(pal.text_muted),
-                        horizontal_space(),
-                        button(text("Filter chats").size(11).color(pal.accent))
-                            .padding([4, 9])
-                            .style(move |_t, s| subtle_btn(pal, s))
-                            .on_press(UiMsg::FilterByLabel(Some(id_filter))),
-                        button(text("Delete").size(11).color(pal.danger))
-                            .padding([4, 9])
-                            .style(move |_t, s| subtle_btn(pal, s))
-                            .on_press(UiMsg::DeleteBusinessLabel(id_del)),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(8),
-                )
-                .padding([8, 10])
-                .style(move |_| inner_surface(pal)),
+            let lcolor = lbl.color;
+            labels_list = labels_list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(pal.bg_card_inner)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                svg()
+                                    .path("icons/label_tag.svg")
+                                    .size(px(15.0))
+                                    .text_color(label_color(lbl.color)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(pal.text_primary)
+                                    .child(lbl.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.text_muted)
+                                    .child(format!("({tagged_count} chats)")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(subtle_btn(
+                                SharedString::from(format!("lbl_flt_{ix}")),
+                                "Filter chats",
+                                pal,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.active_label_filter = Some(id_filter.clone());
+                                    this.active_tab = SidebarTab::Chats;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(subtle_btn(
+                                SharedString::from(format!("lbl_ren_{ix}")),
+                                "Rename",
+                                pal,
+                                cx.listener(move |this, _, _, cx| {
+                                    let new_name =
+                                        this.label_name_input.read(cx).value().trim().to_string();
+                                    if !new_name.is_empty() {
+                                        this.send_cmd(WaCommand::EditLabel {
+                                            id: id_edit.clone(),
+                                            name: new_name,
+                                            color: lcolor,
+                                            is_custom_list: false,
+                                        });
+                                    }
+                                }),
+                            ))
+                            .child(subtle_danger_btn(
+                                SharedString::from(format!("lbl_del_{ix}")),
+                                "Delete",
+                                pal,
+                                cx.listener(move |this, _, _, _| {
+                                    this.send_cmd(WaCommand::DeleteLabel { id: id_del.clone() });
+                                }),
+                            )),
+                    ),
             );
         }
     }
 
-    let labels_card = card(
-        pal,
-        "Labels (synced across devices)",
-        column![
-            row![
-                text_input("Label name (e.g. Pending Payment)", label_name_draft)
-                    .on_input(UiMsg::LabelNameChanged)
-                    .on_submit(UiMsg::CreateBusinessLabel)
-                    .padding(8)
-                    .style(move |_t, s| input_style(pal, s)),
-                color_dots,
-                button(text("Create").size(12).color(pal.on_accent))
-                    .padding([8, 14])
-                    .style(move |_t, s| primary_btn(pal, s))
-                    .on_press(UiMsg::CreateBusinessLabel),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(8),
-            labels_list,
-        ]
-        .spacing(10),
-    );
-
-    let mut qr_list = column![].spacing(6);
-    if quick_replies.is_empty() {
-        qr_list = qr_list.push(
-            text("No quick replies saved yet. Type `/` inside any chat composer to trigger them.")
-                .size(12)
-                .color(pal.text_muted),
-        );
-    } else {
-        for qr in quick_replies {
-            let sc = qr.shortcut.clone();
-            let msg_val = qr.message.clone();
-            qr_list = qr_list.push(
-                container(
-                    row![
-                        column![
-                            text(format!("/{}", qr.shortcut)).size(13).color(pal.accent),
-                            text(&qr.message).size(13).color(pal.text_primary),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                        button(text("Insert").size(12).color(pal.accent))
-                            .padding([5, 10])
-                            .style(move |_t, s| subtle_btn(pal, s))
-                            .on_press(UiMsg::InsertQuickReply(msg_val)),
-                        button(text("Delete").size(12).color(pal.danger))
-                            .padding([5, 10])
-                            .style(move |_t, s| subtle_btn(pal, s))
-                            .on_press(UiMsg::DeleteQuickReply(sc)),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(8),
+    let mut qr_list = div().flex().flex_col().w_full().min_w_0().gap(px(6.0));
+    for (ix, qr) in app.quick_replies.iter().enumerate() {
+        let qid_del = qr.id.clone();
+        let msg_ins = qr.message.clone();
+        qr_list = qr_list.child(
+            div()
+                .flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(12.0))
+                .py(px(9.0))
+                .rounded(px(8.0))
+                .bg(pal.bg_card_inner)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_normal()
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(pal.accent)
+                                .child(format!("/{}", qr.shortcut.trim_start_matches('/'))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(pal.text_primary)
+                                .child(qr.message.clone()),
+                        ),
                 )
-                .padding([9, 12])
-                .style(move |_| inner_surface(pal)),
-            );
-        }
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .gap(px(6.0))
+                        .child(subtle_btn(
+                            SharedString::from(format!("bqr_ins_{ix}")),
+                            "Insert",
+                            pal,
+                            cx.listener(move |this, _, _, cx| {
+                                this.composer_input
+                                    .update(cx, |i, cx| i.set_value(msg_ins.clone(), cx));
+                                this.active_tab = SidebarTab::Chats;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(subtle_danger_btn(
+                            SharedString::from(format!("bqr_del_{ix}")),
+                            "Delete",
+                            pal,
+                            cx.listener(move |this, _, _, _| {
+                                this.send_cmd(WaCommand::DeleteQuickReply {
+                                    id: qid_del.clone(),
+                                });
+                            }),
+                        )),
+                ),
+        );
     }
 
-    let qr_card = card(
-        pal,
-        "Quick replies (synced + live `/` composer menu)",
-        column![
-            row![
-                text_input("Shortcut (e.g. thanks)", qr_shortcut_draft)
-                    .on_input(UiMsg::QuickReplyShortcutChanged)
-                    .padding(8)
-                    .width(Length::Fixed(180.0))
-                    .style(move |_t, s| input_style(pal, s)),
-                text_input("Reply message", qr_message_draft)
-                    .on_input(UiMsg::QuickReplyMessageChanged)
-                    .on_submit(UiMsg::SaveQuickReply)
-                    .padding(8)
-                    .width(Length::Fill)
-                    .style(move |_t, s| input_style(pal, s)),
-                button(text("Save").size(12).color(pal.on_accent))
-                    .padding([8, 14])
-                    .style(move |_t, s| primary_btn(pal, s))
-                    .on_press(UiMsg::SaveQuickReply),
-            ]
-            .spacing(8),
-            qr_list,
-        ]
-        .spacing(10),
-    );
-
-    // 3. Catalog browser card
-    let mut cat_col = column![
-        row![
-            text("Browse your WhatsApp Business catalog and share products into chats.")
-                .size(12)
-                .color(pal.text_muted),
-            horizontal_space(),
-            button(text("Load catalog").size(12).color(pal.accent))
-                .padding([6, 12])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::RefreshCatalog),
-            button(text("Collections").size(12).color(pal.text_primary))
-                .padding([6, 12])
-                .style(move |_t, s| subtle_btn(pal, s))
-                .on_press(UiMsg::FetchCollections),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(8),
-    ]
-    .spacing(8);
-    if catalog.is_empty() {
-        cat_col = cat_col.push(
-            text("No catalog products loaded yet.").size(12).color(pal.text_muted),
-        );
-    } else {
-        for prod in catalog {
-            let share_text = format!(
-                "*{}*\n{}\n{}{}",
-                prod.name,
-                prod.price_display,
-                prod.description,
-                prod.url
-                    .as_deref()
-                    .map(|u| format!("\n{u}"))
-                    .unwrap_or_default()
-            );
-            let thumb_el: Element<'a, UiMsg> = if let Some(h) = prod
-                .image_path
-                .as_ref()
-                .and_then(|p| media_handles.get(p))
-                .cloned()
-            {
-                container(
-                    image(h)
-                        .content_fit(ContentFit::Contain)
-                        .width(Length::Fixed(52.0))
-                        .height(Length::Fixed(52.0)),
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(16.0))
+        .child(detail_card(
+            "Labels (synced across devices)",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(input_wrap(app.label_name_input.clone(), pal))
+                        .child(color_dots)
+                        .child(primary_btn(
+                            "lbl_create",
+                            "Create",
+                            pal,
+                            cx.listener(|this, _, _, cx| {
+                                let name =
+                                    this.label_name_input.read(cx).value().trim().to_string();
+                                if !name.is_empty() {
+                                    let id = format!("{}", (this.labels.len() + 1).max(1));
+                                    let color = this.label_color_draft;
+                                    this.send_cmd(WaCommand::CreateLabel { id, name, color });
+                                    this.label_name_input.update(cx, |i, cx| i.clear(cx));
+                                }
+                            }),
+                        ))
+                        .child(subtle_btn(
+                            "lbl_reorder",
+                            "Sync Order",
+                            pal,
+                            cx.listener(|this, _, _, _| {
+                                let order: Vec<i32> = this
+                                    .labels
+                                    .iter()
+                                    .filter_map(|l| l.id.parse::<i32>().ok())
+                                    .collect();
+                                if !order.is_empty() {
+                                    this.send_cmd(WaCommand::ReorderLabels(order));
+                                }
+                            }),
+                        )),
                 )
-                .style(move |_| container::Style {
-                    border: Border { radius: 8.0.into(), ..Default::default() },
-                    ..Default::default()
-                })
-                .into()
-            } else {
-                container(icons::icon(icons::CATALOGUE, 20.0, pal.accent))
-                    .center_x(Length::Fixed(52.0))
-                    .center_y(Length::Fixed(52.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.accent_dim)),
-                        border: Border { radius: 8.0.into(), ..Default::default() },
-                        ..Default::default()
-                    })
-                    .into()
-            };
-            let prod_card_send = prod.clone();
-            let prod_for_cart = prod.clone();
-            let prod_report_id = prod.id.clone();
-            cat_col = cat_col.push(
-                container(
-                    row![
-                        thumb_el,
-                        column![
-                            text(&prod.name).size(13).color(pal.text_primary),
-                            text(&prod.price_display).size(12).color(pal.accent),
-                            text(&prod.description).size(11).color(pal.text_muted),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                        button(text("Send Card").size(11).color(pal.on_accent))
-                            .padding([6, 10])
-                            .style(move |_t, s| primary_btn(pal, s))
-                            .on_press(UiMsg::SendCatalogProductToActiveChat(prod_card_send)),
-                        button(text("+ Cart").size(11).color(pal.accent))
-                            .padding([6, 10])
-                            .style(move |_t, s| subtle_btn(pal, s))
-                            .on_press(UiMsg::AddProductToCart(prod_for_cart)),
-                        button(text("Insert Text").size(11).color(pal.text_primary))
-                            .padding([6, 10])
-                            .style(move |_t, s| subtle_btn(pal, s))
-                            .on_press(UiMsg::InsertQuickReply(share_text)),
-                        button(text("Report").size(11).color(pal.danger))
-                            .padding([6, 8])
-                            .style(move |_t, s| subtle_btn(pal, s))
-                            .on_press(UiMsg::ReportCatalogProduct(prod_report_id)),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(10),
-                )
-                .padding(10)
-                .style(move |_| inner_surface(pal)),
-            );
-        }
-    }
-    if !collections.is_empty() {
-        for col_item in collections {
-            cat_col = cat_col.push(
-                text(format!("Collection: {} ({} items)", col_item.name, col_item.products.len()))
-                    .size(12)
-                    .color(pal.accent),
-            );
-        }
-    }
-    let catalog_card = card(pal, "Catalogue & Products", cat_col);
-
-    // 3a. Shopping Cart & Order Submission (`WAWebBizCreateOrderJobMutation`)
-    let mut cart_col = column![].spacing(8);
-    if cart.is_empty() {
-        cart_col = cart_col.push(
-            text("Cart is empty. Click \"+ Cart\" on any catalog item to build an order.")
-                .size(12)
-                .color(pal.text_muted),
-        );
-    } else {
-        for item in cart {
-            let pid = item.product.id.clone();
-            cart_col = cart_col.push(
-                container(
-                    row![
-                        text(format!("{}x {}", item.quantity, item.product.name))
-                            .size(13)
-                            .color(pal.text_primary)
-                            .width(Length::Fill),
-                        text(&item.product.price_display).size(12).color(pal.accent),
-                        button(text("Remove").size(11).color(pal.danger))
-                            .padding([4, 8])
-                            .style(move |_t, s| subtle_btn(pal, s))
-                            .on_press(UiMsg::RemoveProductFromCart(pid)),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(8),
-                )
-                .padding([6, 10])
-                .style(move |_| inner_surface(pal)),
-            );
-        }
-        cart_col = cart_col.push(
-            row![
-                button(text("Place Order").size(12).color(pal.on_accent))
-                    .padding([7, 14])
-                    .style(move |_t, s| primary_btn(pal, s))
-                    .on_press(UiMsg::SubmitBusinessOrder),
-                button(text("Refresh Prices").size(12).color(pal.accent))
-                    .padding([7, 12])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::RefreshBusinessCart),
-                button(text("Compliance").size(12).color(pal.text_primary))
-                    .padding([7, 12])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::FetchBusinessCompliance),
-                button(text("Clear Cart").size(12).color(pal.text_muted))
-                    .padding([7, 12])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::ClearBusinessCart),
-            ]
-            .spacing(8),
-        );
-    }
-    let cart_card = card(pal, "Shopping Cart & Checkout", cart_col);
-
-    // 3b. Order lookup card (real `client.business().get_order` over MEX)
-    let mut order_col = column![
-        row![
-            text_input("Order ID", order_id_draft)
-                .on_input(UiMsg::OrderIdDraftChanged)
-                .padding(8)
-                .width(Length::FillPortion(2))
-                .style(move |_t, s| input_style(pal, s)),
-            text_input("Order Token", order_token_draft)
-                .on_input(UiMsg::OrderTokenDraftChanged)
-                .on_submit(UiMsg::LookupOrder)
-                .padding(8)
-                .width(Length::FillPortion(3))
-                .style(move |_t, s| input_style(pal, s)),
-            button(text("Fetch order").size(12).color(pal.on_accent))
-                .padding([8, 14])
-                .style(move |_t, s| primary_btn(pal, s))
-                .on_press(UiMsg::LookupOrder),
-        ]
-        .spacing(8),
-    ]
-    .spacing(8);
-    if let Some(ord) = loaded_order {
-        order_col = order_col.push(
-            text(format!("Order #{} · Total: {}", ord.order_id, ord.total_display))
-                .size(13)
-                .color(pal.accent),
-        );
-        for (name, qty, price) in &ord.items {
-            order_col = order_col.push(
-                text(format!("  {qty}x {name} ({price})"))
-                    .size(12)
-                    .color(pal.text_primary),
-            );
-        }
-    }
-    let order_card = card(pal, "Order Lookup (WhatsApp Commerce)", order_col);
-
-    // 4. Business profile editor card
-    let current_cat = account_kind
-        .business_info()
-        .and_then(|b| b.category.as_deref())
-        .unwrap_or("Business Account");
-    let profile_card = card(
-        pal,
-        "Business Profile Editor",
-        column![
-            text(format!("Category: {current_cat}")).size(12).color(pal.text_muted),
-            text_input("Business description", biz_desc_draft)
-                .on_input(UiMsg::BizDescChanged)
-                .padding(8)
-                .style(move |_t, s| input_style(pal, s)),
-            row![
-                text_input("Street address", biz_addr_draft)
-                    .on_input(UiMsg::BizAddrChanged)
-                    .padding(8)
-                    .style(move |_t, s| input_style(pal, s)),
-                text_input("Email address", biz_email_draft)
-                    .on_input(UiMsg::BizEmailChanged)
-                    .padding(8)
-                    .style(move |_t, s| input_style(pal, s)),
-            ]
-            .spacing(8),
-            row![
-                text_input("Websites (comma-separated https://...)", biz_web_draft)
-                    .on_input(UiMsg::BizWebChanged)
-                    .padding(8)
-                    .style(move |_t, s| input_style(pal, s)),
-                button(text("Save to WhatsApp").size(12).color(pal.on_accent))
-                    .padding([8, 16])
-                    .style(move |_t, s| primary_btn(pal, s))
-                    .on_press(UiMsg::SaveBusinessProfile),
-            ]
-            .spacing(8),
-            row![
-                text("Business Hours:").size(12).color(pal.text_muted),
-                button(text("Mon-Sat 09:00-18:00").size(11).color(pal.text_primary))
-                    .padding([5, 10])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::SaveBusinessHours(false)),
-                button(text("Open 24 Hours").size(11).color(pal.text_primary))
-                    .padding([5, 10])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::SaveBusinessHours(true)),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(8),
-            row![
-                text_input("Cover photo fbid...", biz_cover_id_draft)
-                    .on_input(UiMsg::BizCoverIdDraftChanged)
-                    .padding(7)
-                    .size(12)
-                    .style(move |_t, s| input_style(pal, s)),
-                text_input("meta_hmac token (for set)...", biz_cover_token_draft)
-                    .on_input(UiMsg::BizCoverTokenDraftChanged)
-                    .padding(7)
-                    .size(12)
-                    .style(move |_t, s| input_style(pal, s)),
-                button(text("Set cover").size(11).color(pal.accent))
-                    .padding([6, 10])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::SetBusinessCoverPhoto),
-                button(text("Remove cover").size(11).color(pal.danger))
-                    .padding([6, 10])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::RemoveBusinessCoverPhoto),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(8),
-            row![
-                text_input("Search business categories...", biz_cat_query_draft)
-                    .on_input(UiMsg::BizCategoryQueryChanged)
-                    .on_submit(UiMsg::FetchBusinessCategories)
-                    .padding(7)
-                    .size(12)
-                    .style(move |_t, s| input_style(pal, s)),
-                button(text("Fetch Categories").size(11).color(pal.accent))
-                    .padding([6, 10])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::FetchBusinessCategories),
-                button(text("Short Links").size(11).color(pal.text_primary))
-                    .padding([6, 10])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::FetchBusinessShortLinks),
-                button(
-                    text(if biz_ai_autoreply_enabled {
-                        "AI Auto-Reply: ON"
-                    } else {
-                        "AI Auto-Reply: OFF"
-                    })
-                    .size(11)
-                    .color(if biz_ai_autoreply_enabled { pal.on_accent } else { pal.text_primary }),
-                )
-                .padding([6, 10])
-                .style(move |_t, s| {
-                    if biz_ai_autoreply_enabled {
-                        primary_btn(pal, s)
-                    } else {
-                        subtle_btn(pal, s)
-                    }
-                })
-                .on_press(UiMsg::ToggleBusinessAiAutoReply),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(8),
-        ]
-        .spacing(10),
-    );
-
-    let mut extra_biz_col = column![].spacing(6);
-    if !biz_categories.is_empty() {
-        let cat_names: Vec<String> = biz_categories.iter().take(12).map(|c| c.name.clone()).collect();
-        extra_biz_col = extra_biz_col.push(
-            text(format!("Categories: {}", cat_names.join(" · ")))
-                .size(12)
-                .color(pal.text_muted),
-        );
-    }
-    for (site, shim) in biz_short_links {
-        extra_biz_col = extra_biz_col.push(
-            text(format!("Link: {site} -> {shim}"))
-                .size(12)
-                .color(pal.accent),
-        );
-    }
-
-    let automation_card = card(
-        pal,
-        "Messaging Tools (Away & Greeting Auto-Reply)",
-        column![
-            row![
-                text("Away message").size(13).color(pal.text_primary),
-                horizontal_space(),
-                button(
-                    text(if extras.away_enabled { "ON" } else { "OFF" })
-                        .size(11)
-                        .color(if extras.away_enabled { pal.on_accent } else { pal.text_primary }),
-                )
-                .padding([4, 12])
-                .style(move |_t, s| {
-                    if extras.away_enabled { primary_btn(pal, s) } else { subtle_btn(pal, s) }
-                })
-                .on_press(UiMsg::ToggleAwayMessage),
-            ]
-            .align_y(Alignment::Center),
-            text_input("Away auto-reply message...", extras.away_text)
-                .on_input(UiMsg::AwayMessageTextChanged)
-                .on_submit(UiMsg::SaveBusinessAutomation)
-                .padding(8)
-                .size(12)
-                .style(move |_t, s| input_style(pal, s)),
-            row![
-                text("Greeting message (first contact)").size(13).color(pal.text_primary),
-                horizontal_space(),
-                button(
-                    text(if extras.greeting_enabled { "ON" } else { "OFF" })
-                        .size(11)
-                        .color(if extras.greeting_enabled { pal.on_accent } else { pal.text_primary }),
-                )
-                .padding([4, 12])
-                .style(move |_t, s| {
-                    if extras.greeting_enabled { primary_btn(pal, s) } else { subtle_btn(pal, s) }
-                })
-                .on_press(UiMsg::ToggleGreetingMessage),
-            ]
-            .align_y(Alignment::Center),
-            text_input("Greeting auto-reply message...", extras.greeting_text)
-                .on_input(UiMsg::GreetingMessageTextChanged)
-                .on_submit(UiMsg::SaveBusinessAutomation)
-                .padding(8)
-                .size(12)
-                .style(move |_t, s| input_style(pal, s)),
-            row![
-                horizontal_space(),
-                button(text("Save automation rules").size(12).color(pal.on_accent))
-                    .padding([7, 14])
-                    .style(move |_t, s| primary_btn(pal, s))
-                    .on_press(UiMsg::SaveBusinessAutomation),
-            ],
-        ]
-        .spacing(8),
-    );
-
-    let day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    let days_row = row((0..7).map(|idx| {
-        let on = extras.schedule_days[idx];
-        button(text(day_names[idx]).size(11).color(if on { pal.on_accent } else { pal.text_muted }))
-            .padding([5, 9])
-            .style(move |_t, s| if on { primary_btn(pal, s) } else { subtle_btn(pal, s) })
-            .on_press(UiMsg::ToggleBizScheduleDay(idx))
-            .into()
-    }))
-    .spacing(6);
-    let hours_card = card(
-        pal,
-        "Business Hours Schedule (Mon-Sun)",
-        column![
-            days_row,
-            row![
-                text_input("Open (09:00)", extras.schedule_open_draft)
-                    .on_input(UiMsg::BizScheduleOpenChanged)
-                    .padding(7)
-                    .size(12)
-                    .width(Length::Fixed(110.0))
-                    .style(move |_t, s| input_style(pal, s)),
-                text_input("Close (18:00)", extras.schedule_close_draft)
-                    .on_input(UiMsg::BizScheduleCloseChanged)
-                    .padding(7)
-                    .size(12)
-                    .width(Length::Fixed(110.0))
-                    .style(move |_t, s| input_style(pal, s)),
-                button(
-                    text(if extras.schedule_24h { "Open 24h: ON" } else { "Open 24h" })
-                        .size(11)
-                        .color(if extras.schedule_24h { pal.on_accent } else { pal.text_primary }),
-                )
-                .padding([6, 10])
-                .style(move |_t, s| if extras.schedule_24h { primary_btn(pal, s) } else { subtle_btn(pal, s) })
-                .on_press(UiMsg::ToggleBizSchedule24h),
-                text_input("Hours note (optional)", extras.schedule_note_draft)
-                    .on_input(UiMsg::BizScheduleNoteChanged)
-                    .padding(7)
-                    .size(12)
-                    .style(move |_t, s| input_style(pal, s)),
-                button(text("Sync Hours").size(12).color(pal.on_accent))
-                    .padding([7, 14])
-                    .style(move |_t, s| primary_btn(pal, s))
-                    .on_press(UiMsg::SubmitBusinessSchedule),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(8),
-        ]
-        .spacing(10),
-    );
-
-    let mut manage_prods = column![
-        row![
-            text_input("Product name", extras.prod_name_draft)
-                .on_input(UiMsg::BizProdNameChanged)
-                .padding(7)
-                .size(12)
-                .style(move |_t, s| input_style(pal, s)),
-            text_input("Price (e.g. 29.99)", extras.prod_price_draft)
-                .on_input(UiMsg::BizProdPriceChanged)
-                .padding(7)
-                .size(12)
-                .width(Length::Fixed(120.0))
-                .style(move |_t, s| input_style(pal, s)),
-            text_input("USD", extras.prod_currency_draft)
-                .on_input(UiMsg::BizProdCurrencyChanged)
-                .padding(7)
-                .size(12)
-                .width(Length::Fixed(64.0))
-                .style(move |_t, s| input_style(pal, s)),
-        ]
-        .spacing(8),
-        row![
-            text_input("Description", extras.prod_desc_draft)
-                .on_input(UiMsg::BizProdDescChanged)
-                .padding(7)
-                .size(12)
-                .style(move |_t, s| input_style(pal, s)),
-            text_input("Product URL (optional)", extras.prod_url_draft)
-                .on_input(UiMsg::BizProdUrlChanged)
-                .padding(7)
-                .size(12)
-                .style(move |_t, s| input_style(pal, s)),
-            button(text("+ Add Product").size(12).color(pal.on_accent))
-                .padding([7, 14])
-                .style(move |_t, s| primary_btn(pal, s))
-                .on_press(UiMsg::SubmitCatalogProduct),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(8),
-    ]
-    .spacing(8);
-    for prod in catalog.iter().take(12) {
-        let del_pid = prod.id.clone();
-        manage_prods = manage_prods.push(
-            row![
-                text(if prod.price_display.is_empty() {
-                    prod.name.clone()
-                } else {
-                    format!("{} · {}", prod.name, prod.price_display)
-                })
-                    .size(12)
-                    .color(pal.text_primary),
-                horizontal_space(),
-                button(text("Delete").size(11).color(pal.danger))
-                    .padding([4, 9])
-                    .style(move |_t, s| subtle_btn(pal, s))
-                    .on_press(UiMsg::DeleteCatalogProduct(del_pid)),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(8),
-        );
-    }
-    let catalog_crud_card = card(pal, "Catalog Manager (Create / Delete Products)", manage_prods);
-
-    let mut suite_items = column![
-        labels_card,
-        qr_card,
-        automation_card,
-        hours_card,
-        catalog_crud_card,
-        catalog_card,
-        cart_card,
-        order_card,
-        profile_card
-    ]
-    .spacing(14);
-    if !biz_categories.is_empty() || !biz_short_links.is_empty() {
-        suite_items = suite_items.push(card(pal, "Categories & Profile Short Links", extra_biz_col));
-    }
-
-    pane_shell(
-        pal,
-        icons::STOREFRONT,
-        "Business tools",
-        "Labels, Quick replies, Catalogue, Cart & Orders, Categories, Short Links, AI Auto-Reply & Profile",
-        suite_items,
-    )
-}
-
-pub fn view_broadcast_pane<'a>(
-    pal: Palette,
-    chats: &'a [ChatRow],
-    labels: &'a [BusinessLabel],
-    selected_targets: &'a HashSet<String>,
-    draft: &'a str,
-) -> Element<'a, UiMsg> {
-    let mut label_picks = row![].spacing(6);
-    for lbl in labels {
-        let lid = lbl.id.clone();
-        label_picks = label_picks.push(
-            button(
-                row![
-                    icons::icon(icons::LABEL_TAG, 13.0, label_color(lbl.color)),
-                    text(&lbl.name).size(12).color(pal.text_primary),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(5),
-            )
-            .padding([5, 10])
-            .style(move |_t, s| subtle_btn(pal, s))
-            .on_press(UiMsg::SelectBroadcastLabel(lid)),
-        );
-    }
-
-    let mut chat_picks = column![].spacing(6);
-    for c in chats.iter().filter(|c| !c.jid.as_str().ends_with("@g.us")).take(30) {
-        let jid_str = c.jid.as_str().to_string();
-        let checked = selected_targets.contains(&jid_str);
-        let clean_name = if c.name.contains('@') || c.name.trim().is_empty() {
-            formatting::format_jid_human(c.jid.as_str())
-        } else {
-            c.name.clone()
-        };
-        let clean_phone = formatting::format_jid_human(c.jid.as_str());
-        chat_picks = chat_picks.push(
-            button(
-                row![
-                    text(if checked { "[Selected]" } else { "[  ]" })
-                        .size(12)
-                        .color(if checked { pal.accent } else { pal.text_muted }),
-                    text(clean_name)
-                        .size(13)
-                        .shaping(text::Shaping::Advanced)
-                        .color(pal.text_primary),
-                    horizontal_space(),
-                    text(clean_phone).size(11).color(pal.text_muted),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(10),
-            )
-            .width(Length::Fill)
-            .padding([7, 10])
-            .style(move |_t, s| subtle_btn(pal, s))
-            .on_press(UiMsg::ToggleBroadcastTarget(jid_str)),
-        );
-    }
-
-    let body = column![
-        card(
+                .child(labels_list),
             pal,
-            "Compose Business Broadcast",
-            column![
-                text(format!("{} recipient(s) selected", selected_targets.len()))
-                    .size(12)
-                    .color(pal.accent),
-                label_picks,
-                text_input("Type broadcast message...", draft)
-                    .on_input(UiMsg::BroadcastDraftChanged)
-                    .on_submit(UiMsg::SendBroadcast)
-                    .padding(10)
-                    .style(move |_t, s| input_style(pal, s)),
-                row![
-                    button(text("Save synced list").size(12).color(pal.text_primary))
-                        .padding([8, 12])
-                        .style(move |_t, s| subtle_btn(pal, s))
-                        .on_press(UiMsg::SaveBroadcastList),
-                    horizontal_space(),
-                    button(text("Send broadcast").size(13).color(pal.on_accent))
-                        .padding([8, 16])
-                        .style(move |_t, s| primary_btn(pal, s))
-                        .on_press(UiMsg::SendBroadcast),
-                ],
-            ]
-            .spacing(10),
-        ),
-        card(pal, "Select recipients", chat_picks),
-    ]
-    .spacing(14);
-
-    pane_shell(
-        pal,
-        icons::BROADCAST,
-        "Business Broadcast",
-        "Send targeted encrypted messages to labeled customer lists",
-        body,
-    )
+        ))
+        .child(detail_card(
+            "Quick Replies (/shortcut)",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w(px(170.0))
+                                .child(input_wrap(app.qr_shortcut_input.clone(), pal)),
+                        )
+                        .child(input_wrap(app.qr_message_input.clone(), pal))
+                        .child(primary_btn(
+                            "bqr_save",
+                            "Save",
+                            pal,
+                            cx.listener(|this, _, _, cx| {
+                                let shortcut = this
+                                    .qr_shortcut_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .trim_start_matches('/')
+                                    .to_string();
+                                let message =
+                                    this.qr_message_input.read(cx).value().trim().to_string();
+                                if !shortcut.is_empty() && !message.is_empty() {
+                                    let id = format!("qr_{}", crate::ui::app::now_ms());
+                                    let _ = this.store.upsert_quick_reply(&id, &shortcut, &message);
+                                    this.quick_replies = this.store.list_quick_replies();
+                                    this.send_cmd(WaCommand::UpsertQuickReply {
+                                        id,
+                                        shortcut,
+                                        message,
+                                        keywords: Vec::new(),
+                                    });
+                                    this.qr_shortcut_input.update(cx, |i, cx| i.clear(cx));
+                                    this.qr_message_input.update(cx, |i, cx| i.clear(cx));
+                                    cx.notify();
+                                }
+                            }),
+                        )),
+                )
+                .child(qr_list),
+            pal,
+        ))
+        .into_any_element()
 }
 
-pub fn view_advertise_pane<'a>(pal: Palette) -> Element<'a, UiMsg> {
-    let body = column![card(
-        pal,
-        "Click-to-WhatsApp Ads",
-        column![
-            text("Create and manage Facebook and Instagram ads that open directly into your WhatsApp Business inbox.")
-                .size(13)
-                .color(pal.text_primary),
-            text("Meta Ads Manager runs in your system browser with your Meta Business account.")
-                .size(12)
-                .color(pal.text_muted),
-            button(
-                row![
-                    icons::icon(icons::EXTERNAL_OPEN, 15.0, pal.on_accent),
-                    text("Open Meta Ads Manager").size(13).color(pal.on_accent),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(8),
+fn render_biz_crm_team(app: &WaGpuiApp, pal: Palette, cx: &mut Context<WaGpuiApp>) -> AnyElement {
+    let mut crm_list = div().flex().flex_col().gap(px(8.0));
+    if app.crm_customers.is_empty() {
+        crm_list = crm_list.child(div().text_size(px(12.5)).text_color(pal.text_muted).child(
+            "No CRM customer profiles yet. Sync from server or save the active chat contact.",
+        ));
+    } else {
+        for (ix, c) in app.crm_customers.iter().enumerate() {
+            let cjid_del = c.jid.clone();
+            crm_list = crm_list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(pal.bg_card_inner)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child(format!("{} · {}", c.name, c.outcome_status)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(pal.text_muted)
+                                    .child(c.notes.clone()),
+                            ),
+                    )
+                    .child(subtle_danger_btn(
+                        SharedString::from(format!("crm_del_{ix}")),
+                        "Remove",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::DeleteCrmCustomer {
+                                jid: cjid_del.clone(),
+                            });
+                        }),
+                    )),
+            );
+        }
+    }
+
+    let mut team_list = div().flex().flex_col().gap(px(8.0));
+    if app.team_invites.is_empty() {
+        team_list = team_list.child(
+            div()
+                .text_size(px(12.5))
+                .text_color(pal.text_muted)
+                .child("No pending team invitations."),
+        );
+    } else {
+        for (ix, inv) in app.team_invites.iter().enumerate() {
+            let inv_id = inv.id.clone();
+            team_list = team_list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(pal.bg_card_inner)
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(pal.text_primary)
+                            .child(format!(
+                                "{} · {} ({})",
+                                inv.email_or_phone, inv.role, inv.status
+                            )),
+                    )
+                    .child(subtle_danger_btn(
+                        SharedString::from(format!("team_rm_{ix}")),
+                        "Revoke",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::RemoveTeamInvitation {
+                                invite_id: inv_id.clone(),
+                            });
+                        }),
+                    )),
+            );
+        }
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(16.0))
+        .child(detail_card(
+            "CRM & Multi-Agent Controls",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.0))
+                        .child(input_wrap(app.eco_input_a.clone(), pal))
+                        .child(input_wrap(app.eco_input_b.clone(), pal)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(primary_btn(
+                            "crm_sync",
+                            "Sync CRM Customers",
+                            pal,
+                            cx.listener(|this, _, _, _| {
+                                this.send_cmd(WaCommand::FetchCrmCustomers);
+                            }),
+                        ))
+                        .child(subtle_btn(
+                            "team_sync",
+                            "Load Team Invites",
+                            pal,
+                            cx.listener(|this, _, _, _| {
+                                this.send_cmd(WaCommand::FetchTeamInvitations);
+                            }),
+                        ))
+                        .child(subtle_btn(
+                            "crm_add_active",
+                            "Save Active Contact to CRM",
+                            pal,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(j) = this.selected_jid.clone() {
+                                    let name = this.resolve_contact_label(j.as_str());
+                                    let profile = CrmCustomerProfile {
+                                        jid: j.as_str().to_string(),
+                                        name,
+                                        phone: formatting::strip_jid_user(j.as_str()).to_string(),
+                                        email: String::new(),
+                                        notes: String::new(),
+                                        outcome_status: "Lead".into(),
+                                        custom_fields: Vec::new(),
+                                    };
+                                    this.send_cmd(WaCommand::UpsertCrmCustomer(profile));
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                        .child(subtle_btn(
+                            "crm_new_field",
+                            "Add Custom Field",
+                            pal,
+                            cx.listener(|this, _, _, cx| {
+                                let field_name =
+                                    this.eco_input_a.read(cx).value().trim().to_string();
+                                if !field_name.is_empty() {
+                                    this.send_cmd(WaCommand::CreateCrmCustomField { field_name });
+                                }
+                            }),
+                        ))
+                        .child(primary_btn(
+                            "team_invite",
+                            "Invite Team Agent",
+                            pal,
+                            cx.listener(|this, _, _, cx| {
+                                let email_or_phone =
+                                    this.eco_input_a.read(cx).value().trim().to_string();
+                                let role = this.eco_input_b.read(cx).value().trim().to_string();
+                                if !email_or_phone.is_empty() {
+                                    this.send_cmd(WaCommand::CreateTeamInvitation {
+                                        email_or_phone,
+                                        role: if role.is_empty() {
+                                            "AGENT".into()
+                                        } else {
+                                            role
+                                        },
+                                    });
+                                }
+                            }),
+                        )),
+                ),
+            pal,
+        ))
+        .child(detail_card("Customer Profiles", crm_list, pal))
+        .child(detail_card("Team Invitations", team_list, pal))
+        .into_any_element()
+}
+
+// ============================================================================
+// 5. ADVERTISE — 2-Column Split-Pane + CTWA Ad Pages & Daily Reach Cards
+// ============================================================================
+
+pub fn render_advertise_view(
+    app: &WaGpuiApp,
+    pal: Palette,
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let sidebar = div()
+        .flex()
+        .flex_col()
+        .w(px(340.0))
+        .h_full()
+        .bg(pal.bg_list)
+        .border_r_1()
+        .border_color(pal.border_hairline)
+        .child(
+            div()
+                .px(px(16.0))
+                .py(px(14.0))
+                .border_b_1()
+                .border_color(pal.border_hairline)
+                .child(
+                    div()
+                        .text_size(px(22.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(pal.text_primary)
+                        .child("Advertise"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .p(px(14.0))
+                .child(div().text_size(px(12.5)).text_color(pal.text_muted).child(
+                    "Click-to-WhatsApp Ads open directly into your WhatsApp Business inbox.",
+                ))
+                .child(primary_btn(
+                    "ads_pages",
+                    "Load Linked Facebook / IG Pages",
+                    pal,
+                    cx.listener(|this, _, _, _| {
+                        this.send_cmd(WaCommand::FetchCtwaAdPages);
+                    }),
+                ))
+                .child(subtle_btn(
+                    "ads_reach",
+                    "Estimate Daily Reach ($10 / 7d)",
+                    pal,
+                    cx.listener(|this, _, _, _| {
+                        this.send_cmd(WaCommand::FetchCtwaEstimatedReach {
+                            budget_cents: 1000,
+                            duration_days: 7,
+                            currency: "USD".into(),
+                        });
+                    }),
+                ))
+                .child(subtle_btn(
+                    "ads_identity",
+                    "Init CTWA Ads Identity",
+                    pal,
+                    cx.listener(|this, _, _, _| {
+                        this.send_cmd(WaCommand::CreateCtwaAdsIdentity);
+                    }),
+                ))
+                .child(subtle_btn(
+                    "ads_mgr_ext",
+                    "Open Meta Ads Manager",
+                    pal,
+                    cx.listener(|_, _, _, _| {
+                        let _ = crate::os_integration::open_url_in_browser(
+                            "https://adsmanager.facebook.com",
+                        );
+                    }),
+                )),
+        );
+
+    let mut pages_col = div().flex().flex_col().gap(px(8.0));
+    if app.ctwa_ad_pages.is_empty() {
+        pages_col = pages_col.child(div().text_size(px(12.5)).text_color(pal.text_muted).child(
+            "No linked Facebook/Instagram pages loaded yet. Click Load Linked Pages on the left.",
+        ));
+    } else {
+        for page in &app.ctwa_ad_pages {
+            pages_col = pages_col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(pal.bg_card_inner)
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(pal.text_primary)
+                            .child(format!("{} ({})", page.name, page.account_type)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(pal.text_muted)
+                            .child(format!("ID: {}", page.page_id)),
+                    ),
+            );
+        }
+    }
+
+    let reach_body = if let Some(est) = &app.ctwa_reach {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(info_row(
+                "Estimated daily reach",
+                &format!("{} – {} accounts/day", est.daily_min, est.daily_max),
+                pal,
+            ))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(pal.accent)
+                    .child(est.summary.clone()),
             )
-            .padding([9, 16])
-            .style(move |_t, s| primary_btn(pal, s))
-            .on_press(UiMsg::OpenExternalUrl("https://adsmanager.facebook.com".to_string())),
-        ]
-        .spacing(12),
-    )]
-    .spacing(14);
+    } else {
+        div().child(
+            div()
+                .text_size(px(12.5))
+                .text_color(pal.text_muted)
+                .child("Run Estimate Daily Reach ($10 / 7d) to preview live MEX reach metrics."),
+        )
+    };
 
-    pane_shell(pal, icons::ADVERTISE, "Advertise", "Meta Ads Manager integration", body)
+    div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .size_full()
+        .bg(pal.bg_app)
+        .child(sidebar)
+        .child(detail_pane_shell(
+            "icons/advertise.svg",
+            "Click-to-WhatsApp Ads",
+            "Meta Ads Manager integration, linked pages & live reach estimates",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(16.0))
+                .child(detail_card("Daily Reach Estimation", reach_body, pal))
+                .child(detail_card(
+                    "Linked Facebook & Instagram Pages",
+                    pages_col,
+                    pal,
+                )),
+            pal,
+        ))
+        .into_any_element()
 }
 
-fn pane_shell<'a>(
+// ============================================================================
+// 6. BROADCAST — 2-Column Split-Pane (Left Recipient Picker + Right Campaign Composer)
+// ============================================================================
+
+pub fn render_broadcast_view(
+    app: &WaGpuiApp,
     pal: Palette,
-    icon_bytes: &'static [u8],
-    title: &'a str,
-    subtitle: &'a str,
-    body: impl Into<Element<'a, UiMsg>>,
-) -> Element<'a, UiMsg> {
-    let header = container(
-        row![
-            icons::icon(icon_bytes, 22.0, pal.accent),
-            column![
-                text(title).size(20).color(pal.text_primary),
-                text(subtitle).size(12).color(pal.text_muted),
-            ]
-            .spacing(2),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(12),
-    )
-    .width(Length::Fill)
-    .padding([16, 24])
-    .style(move |_| container::Style {
-        background: Some(Background::Color(pal.bg_chrome)),
-        border: Border {
-            color: pal.border_subtle,
-            width: 1.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-
-    container(
-        column![
-            header,
-            scrollable(
-                container(container(body.into()).max_width(820.0).width(Length::Fill))
-                    .width(Length::Fill)
-                    .center_x(Length::Fill)
-                    .padding(24),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill),
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(pal.bg_app)),
-        ..Default::default()
-    })
-    .into()
-}
-
-fn sidebar_shell<'a>(
-    pal: Palette,
-    title: &'a str,
-    sub_bar: impl Into<Element<'a, UiMsg>>,
-    content: impl Into<Element<'a, UiMsg>>,
-) -> Element<'a, UiMsg> {
-    container(
-        column![
-            container(text(title).size(22).color(pal.text_primary)).padding([14, 16]),
-            container(sub_bar.into()).padding([0, 12]),
-            content.into(),
-        ]
-        .spacing(8),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(pal.bg_list)),
-        border: Border {
-            color: pal.border_subtle,
-            width: 1.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    })
-    .into()
-}
-
-fn sidebar_shell_with_action<'a>(
-    pal: Palette,
-    title: &'a str,
-    action: impl Into<Element<'a, UiMsg>>,
-    sub_bar: impl Into<Element<'a, UiMsg>>,
-    content: impl Into<Element<'a, UiMsg>>,
-) -> Element<'a, UiMsg> {
-    container(
-        column![
-            container(
-                row![
-                    text(title).size(22).color(pal.text_primary),
-                    horizontal_space(),
-                    action.into(),
-                ]
-                .align_y(Alignment::Center),
-            )
-            .padding([14, 16]),
-            container(sub_bar.into()).padding([0, 12]),
-            content.into(),
-        ]
-        .spacing(8),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(pal.bg_list)),
-        border: Border {
-            color: pal.border_subtle,
-            width: 1.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    })
-    .into()
-}
-
-fn empty_detail_stage<'a>(
-    pal: Palette,
-    icon_bytes: &'static [u8],
-    title: &'a str,
-    subtitle: &'a str,
-    action: Option<(&'a str, UiMsg)>,
-) -> Element<'a, UiMsg> {
-    let mut center_col = column![
-        container(icons::icon(icon_bytes, 40.0, pal.accent))
-            .center_x(Length::Fixed(84.0))
-            .center_y(Length::Fixed(84.0))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(pal.accent_dim)),
-                border: Border {
-                    color: pal.border_subtle,
-                    width: 1.0,
-                    radius: 42.0.into(),
-                },
-                ..Default::default()
-            }),
-        text(title)
-            .size(24)
-            .font(iced::Font {
-                weight: iced::font::Weight::Medium,
-                ..iced::Font::DEFAULT
-            })
-            .color(pal.text_primary),
-        container(text(subtitle).size(13).color(pal.text_muted)).max_width(420.0),
-    ]
-    .align_x(Alignment::Center)
-    .spacing(12);
-
-    if let Some((btn_label, msg)) = action {
-        center_col = center_col.push(
-            button(text(btn_label).size(13).color(pal.on_accent))
-                .padding([9, 20])
-                .style(move |_t, s| primary_btn(pal, s))
-                .on_press(msg),
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let mut label_picks = div().flex().flex_wrap().gap(px(6.0)).px(px(12.0));
+    for (ix, lbl) in app.labels.iter().enumerate() {
+        let lid = lbl.id.clone();
+        label_picks = label_picks.child(
+            div()
+                .id(SharedString::from(format!("bcast_lbl_{ix}")))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(8.0))
+                .bg(pal.bg_chrome)
+                .border_1()
+                .border_color(pal.border_hairline)
+                .cursor_pointer()
+                .hover(|s| s.bg(pal.bg_hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    for (cjid, lids) in &this.chat_labels {
+                        if lids.contains(&lid) && !cjid.ends_with("@g.us") {
+                            this.broadcast_targets.insert(cjid.clone());
+                        }
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    svg()
+                        .path("icons/label_tag.svg")
+                        .size(px(12.0))
+                        .text_color(label_color(lbl.color)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(pal.text_primary)
+                        .child(lbl.name.clone()),
+                ),
         );
     }
 
-    let footer = row![
-        icons::icon(icons::LOCK, 12.0, pal.text_muted),
-        text("End-to-end encrypted · Native Rust Desktop")
-            .size(11)
-            .color(pal.text_muted),
-    ]
-    .align_y(Alignment::Center)
-    .spacing(6);
+    let mut recip_list = div()
+        .id("bcast_recips_scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .overflow_y_scroll()
+        .px(px(10.0))
+        .py(px(6.0))
+        .gap(px(4.0));
 
-    container(
-        column![
-            iced::widget::vertical_space(),
-            center_col.padding(24),
-            iced::widget::vertical_space(),
-            container(footer).padding([18, 0]),
-        ]
-        .align_x(Alignment::Center)
-        .width(Length::Fill)
-        .height(Length::Fill),
-    )
-    .center_x(Length::Fill)
-    .center_y(Length::Fill)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(pal.bg_app)),
-        ..Default::default()
-    })
-    .into()
-}
+    for (ix, c) in app
+        .chats
+        .iter()
+        .filter(|c| !c.jid.as_str().ends_with("@g.us"))
+        .take(40)
+        .enumerate()
+    {
+        let jid_str = c.jid.as_str().to_string();
+        let checked = app.broadcast_targets.contains(&jid_str);
+        let name = app.resolve_chat_title(c);
+        let j_tog = jid_str.clone();
+        recip_list = recip_list.child(
+            div()
+                .id(SharedString::from(format!("bcast_rec_{ix}")))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(if checked { pal.accent_dim } else { pal.bg_list })
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(if checked {
+                        pal.accent_dim
+                    } else {
+                        pal.bg_chrome
+                    })
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.broadcast_targets.remove(&j_tog) {
+                        this.broadcast_targets.insert(j_tog.clone());
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_1()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded(px(4.0))
+                                .bg(if checked { pal.accent } else { pal.bg_chrome })
+                                .border_1()
+                                .border_color(if checked {
+                                    pal.accent
+                                } else {
+                                    pal.border_hairline
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.0))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(pal.on_accent)
+                                .child(if checked { "✓" } else { "" }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(pal.text_primary)
+                                .truncate()
+                                .child(name),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(pal.text_muted)
+                        .child(formatting::format_jid_human(&jid_str)),
+                ),
+        );
+    }
 
-fn list_row_btn(pal: Palette, active: bool, status: button::Status) -> button::Style {
-    let bg = if active {
-        pal.bg_hover
-    } else if matches!(status, button::Status::Hovered) {
-        pal.bg_chrome
+    let sidebar = div()
+        .flex()
+        .flex_col()
+        .w(px(380.0))
+        .h_full()
+        .bg(pal.bg_list)
+        .border_r_1()
+        .border_color(pal.border_hairline)
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(16.0))
+                .pt(px(14.0))
+                .pb(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(22.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(pal.text_primary)
+                        .child("Broadcast"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(pal.accent)
+                        .child(format!("{} selected", app.broadcast_targets.len())),
+                ),
+        )
+        .child(label_picks)
+        .child(recip_list);
+
+    let mut camp_list = div().flex().flex_col().gap(px(8.0));
+    if app.broadcast_campaigns.is_empty() {
+        camp_list = camp_list.child(
+            div()
+                .text_size(px(12.5))
+                .text_color(pal.text_muted)
+                .child("No broadcast campaigns launched yet."),
+        );
     } else {
-        Color::TRANSPARENT
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: pal.text_primary,
-        border: Border {
-            radius: 10.0.into(),
-            ..Default::default()
-        },
-        ..Default::default()
+        for c in &app.broadcast_campaigns {
+            camp_list = camp_list.child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(pal.bg_card_inner)
+                    .border_1()
+                    .border_color(pal.border_hairline)
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(pal.text_primary)
+                            .child(format!(
+                                "{} · {}/{} delivered",
+                                c.name, c.delivered_count, c.recipient_count
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(pal.text_muted)
+                            .child(c.message.clone()),
+                    ),
+            );
+        }
     }
+
+    let composer = detail_card(
+        "Compose Business Broadcast",
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(input_wrap(app.broadcast_input.clone(), pal))
+            .child(input_wrap(app.eco_input_a.clone(), pal))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(primary_btn(
+                        "bcast_launch",
+                        "Launch Campaign",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            let body = this.broadcast_input.read(cx).value().trim().to_string();
+                            if body.is_empty() {
+                                return;
+                            }
+                            let recips: Vec<Jid> = if !this.broadcast_targets.is_empty() {
+                                this.broadcast_targets
+                                    .iter()
+                                    .cloned()
+                                    .map(Jid::new)
+                                    .collect()
+                            } else {
+                                this.chats
+                                    .iter()
+                                    .filter(|c| c.favorite && !c.jid.as_str().ends_with("@g.us"))
+                                    .map(|c| c.jid.clone())
+                                    .collect()
+                            };
+                            if !recips.is_empty() {
+                                let name = this.eco_input_a.read(cx).value().trim().to_string();
+                                this.send_cmd(WaCommand::LaunchMarketingCampaign {
+                                    name: if name.is_empty() {
+                                        "Broadcast Campaign".into()
+                                    } else {
+                                        name
+                                    },
+                                    message: body,
+                                    recipients: recips,
+                                });
+                                this.broadcast_input.update(cx, |i, cx| i.clear(cx));
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "bcast_direct",
+                        "Send Direct Broadcast",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            let text = this.broadcast_input.read(cx).value().trim().to_string();
+                            if text.is_empty() {
+                                return;
+                            }
+                            let recipients: Vec<Jid> = if !this.broadcast_targets.is_empty() {
+                                this.broadcast_targets
+                                    .iter()
+                                    .cloned()
+                                    .map(Jid::new)
+                                    .collect()
+                            } else {
+                                this.chats
+                                    .iter()
+                                    .filter(|c| c.favorite && !c.jid.as_str().ends_with("@g.us"))
+                                    .map(|c| c.jid.clone())
+                                    .collect()
+                            };
+                            if !recipients.is_empty() {
+                                this.send_cmd(WaCommand::SendBroadcast { recipients, text });
+                                this.broadcast_input.update(cx, |i, cx| i.clear(cx));
+                            }
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "bcast_save_list",
+                        "Save Synced List",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            let list_name = this.eco_input_a.read(cx).value().trim().to_string();
+                            let recipients: Vec<String> = if !this.broadcast_targets.is_empty() {
+                                this.broadcast_targets.iter().cloned().collect()
+                            } else {
+                                this.chats
+                                    .iter()
+                                    .filter(|c| c.favorite && !c.jid.as_str().ends_with("@g.us"))
+                                    .map(|c| c.jid.as_str().to_string())
+                                    .collect()
+                            };
+                            this.send_cmd(WaCommand::SaveBusinessBroadcastList {
+                                id: format!("bl_{}", crate::ui::app::now_ms()),
+                                name: if list_name.is_empty() {
+                                    "Broadcast List".into()
+                                } else {
+                                    list_name
+                                },
+                                recipients,
+                            });
+                        }),
+                    )),
+            ),
+        pal,
+    );
+
+    div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .size_full()
+        .bg(pal.bg_app)
+        .child(sidebar)
+        .child(detail_pane_shell(
+            "icons/broadcast.svg",
+            "Business Broadcast",
+            "Send targeted encrypted messages to selected contacts or labeled customer lists",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(16.0))
+                .child(composer)
+                .child(detail_card("Campaign History", camp_list, pal)),
+            pal,
+        ))
+        .into_any_element()
 }
 
-fn pill_toggle<'a>(
+// ============================================================================
+// 7. META AI & SHARABLE EVENTS — 2-Column Split-Pane
+// ============================================================================
+
+pub fn render_meta_ai_and_events_view(
+    app: &WaGpuiApp,
     pal: Palette,
-    label: &'a str,
-    active: bool,
-    msg: UiMsg,
-) -> Element<'a, UiMsg> {
-    button(
-        text(label)
-            .size(12)
-            .color(if active { pal.accent } else { pal.text_muted }),
-    )
-    .padding([4, 12])
-    .style(move |_t, s| button::Style {
-        background: Some(Background::Color(if active {
-            pal.accent_dim
-        } else if matches!(s, button::Status::Hovered) {
-            pal.bg_hover
-        } else {
-            pal.bg_chrome
-        })),
-        text_color: if active { pal.accent } else { pal.text_muted },
-        border: Border {
-            color: pal.border_subtle,
-            width: 1.0,
-            radius: 14.0.into(),
-        },
-        ..Default::default()
-    })
-    .on_press(msg)
-    .into()
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let mut bots_list = div()
+        .id("ai_bots_scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .overflow_y_scroll()
+        .px(px(10.0))
+        .py(px(8.0))
+        .gap(px(6.0));
+    if app.bots.is_empty() {
+        bots_list = bots_list.child(
+            div()
+                .p(px(14.0))
+                .text_size(px(12.5))
+                .text_color(pal.text_muted)
+                .child("Click Refresh AI Studio to discover Meta AI assistants."),
+        );
+    } else {
+        for (ix, bot) in app.bots.iter().take(20).enumerate() {
+            let bjid = bot.jid.clone();
+            bots_list = bots_list.child(
+                div()
+                    .id(SharedString::from(format!("bot_{ix}")))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(pal.bg_card_inner)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.bg_hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.active_tab = SidebarTab::Chats;
+                        this.open_dm_chat(&bjid, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .text_color(pal.text_primary)
+                            .child(bot.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(pal.accent)
+                            .child("Chat"),
+                    ),
+            );
+        }
+    }
+
+    let sidebar = div()
+        .flex()
+        .flex_col()
+        .w(px(360.0))
+        .h_full()
+        .bg(pal.bg_list)
+        .border_r_1()
+        .border_color(pal.border_hairline)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(16.0))
+                .py(px(14.0))
+                .border_b_1()
+                .border_color(pal.border_hairline)
+                .child(
+                    div()
+                        .text_size(px(21.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(pal.text_primary)
+                        .child("Meta AI"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.0))
+                        .child(primary_btn(
+                            "ai_load_bots",
+                            "Refresh",
+                            pal,
+                            cx.listener(|this, _, _, _| {
+                                this.send_cmd(WaCommand::FetchBots);
+                            }),
+                        ))
+                        .child(subtle_btn(
+                            "ai_load_profiles",
+                            "Profiles",
+                            pal,
+                            cx.listener(|this, _, _, _| {
+                                let persona_ids: Vec<String> = this
+                                    .bots
+                                    .iter()
+                                    .map(|b| b.persona_id.clone())
+                                    .filter(|s| !s.is_empty())
+                                    .take(12)
+                                    .collect();
+                                this.send_cmd(WaCommand::FetchBotProfiles { persona_ids });
+                            }),
+                        )),
+                ),
+        )
+        .child(bots_list);
+
+    let mut ev_col = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(div().flex().child(subtle_btn(
+            "ev_list_sync",
+            "Load Sharable Events",
+            pal,
+            cx.listener(|this, _, _, _| {
+                this.send_cmd(WaCommand::ListSharableEvents);
+            }),
+        )));
+    for (ix, ev) in app.sharable_events.iter().enumerate() {
+        let ev_id = ev.id.clone();
+        ev_col = ev_col.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(12.0))
+                .py(px(9.0))
+                .rounded(px(8.0))
+                .bg(pal.bg_card_inner)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(pal.text_primary)
+                                .child(ev.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(pal.text_muted)
+                                .child(ev.location.clone()),
+                        ),
+                )
+                .child(subtle_danger_btn(
+                    SharedString::from(format!("ev_del_{ix}")),
+                    "Delete",
+                    pal,
+                    cx.listener(move |this, _, _, _| {
+                        this.send_cmd(WaCommand::DeleteSharableEvent {
+                            event_id: ev_id.clone(),
+                        });
+                    }),
+                )),
+        );
+    }
+
+    let mut det_col = div().flex().flex_col().gap(px(16.0)).child(detail_card(
+        "Sharable Events (External Links)",
+        ev_col,
+        pal,
+    ));
+
+    if !app.bot_profiles.is_empty() {
+        let mut pbox = div().flex().flex_col().gap(px(10.0));
+        for (ix, bp) in app.bot_profiles.iter().enumerate() {
+            let jid_open = Jid::new(bp.jid.clone());
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(pal.bg_card_inner)
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(pal.text_primary)
+                                .child(format!("{} · {}", bp.name, bp.category)),
+                        )
+                        .child(primary_btn(
+                            SharedString::from(format!("bot_prof_chat_{ix}")),
+                            "Chat",
+                            pal,
+                            cx.listener(move |this, _, window, cx| {
+                                this.active_tab = SidebarTab::Chats;
+                                this.select_chat(jid_open.clone(), window, cx);
+                            }),
+                        )),
+                )
+                .when(!bp.tagline.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(pal.accent)
+                            .child(bp.tagline.clone()),
+                    )
+                })
+                .when(!bp.description.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(pal.text_muted)
+                            .child(bp.description.clone()),
+                    )
+                });
+            if !bp.prompts.is_empty() {
+                let mut prow = div().flex().flex_wrap().gap(px(6.0));
+                for (p_ix, pr) in bp.prompts.iter().take(4).enumerate() {
+                    let txt = pr.clone();
+                    let bj = Jid::new(bp.jid.clone());
+                    prow = prow.child(subtle_btn(
+                        SharedString::from(format!("bot_pr_{ix}_{p_ix}")),
+                        pr,
+                        pal,
+                        cx.listener(move |this, _, window, cx| {
+                            this.active_tab = SidebarTab::Chats;
+                            this.select_chat(bj.clone(), window, cx);
+                            this.composer_input
+                                .update(cx, |inp, cx| inp.set_value(txt.clone(), cx));
+                        }),
+                    ));
+                }
+                card = card.child(prow);
+            }
+            pbox = pbox.child(card);
+        }
+        det_col = det_col.child(detail_card("Loaded Bot Profiles", pbox, pal));
+    }
+
+    let view = div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .size_full()
+        .bg(pal.bg_app)
+        .child(sidebar)
+        .child(detail_pane_shell(
+            "icons/meta_ai.svg",
+            "Meta AI & Sharable Events",
+            "AI Studio assistants, prompt starters & external sharable events",
+            det_col,
+            pal,
+        ))
+        .into_any_element();
+
+    canvas_fx::fade_in_panel("meta_ai_view_anim", view, 140, app.settings.reduced_motion)
 }
 
-fn card<'a>(
+// ============================================================================
+// 8. STARRED MESSAGES — Clean GitHub Pane with Direct Jump to Chat & Message
+// ============================================================================
+
+pub fn render_starred_view(
+    app: &WaGpuiApp,
     pal: Palette,
-    title: &'a str,
-    content: impl Into<Element<'a, UiMsg>>,
-) -> Element<'a, UiMsg> {
-    container(
-        column![
-            text(title).size(14).color(pal.accent),
-            content.into(),
-        ]
-        .spacing(12),
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let mut rows = div().flex().flex_col().gap(px(8.0));
+    if app.starred_messages.is_empty() {
+        rows = rows.child(
+            div()
+                .text_size(px(13.0))
+                .text_color(pal.text_muted)
+                .child("No starred messages yet. Star any message to find it quickly here."),
+        );
+    } else {
+        for (ix, m) in app.starred_messages.iter().enumerate() {
+            let cjid = m.chat_jid.clone();
+            let mid = m.id.as_str().to_string();
+            let chat_lbl = app.resolve_contact_label(m.chat_jid.as_str());
+            let sender_lbl = app.resolve_contact_label(&m.sender);
+            rows = rows.child(
+                div()
+                    .id(SharedString::from(format!("star_{ix}")))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(pal.bg_list)
+                    .border_1()
+                    .border_color(pal.border_hairline)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.bg_hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.active_tab = SidebarTab::Chats;
+                        this.select_chat(cjid.clone(), window, cx);
+                        this.jump_to_message(&mid, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_size(px(11.5))
+                            .text_color(pal.accent)
+                            .child(format!("{sender_lbl} · {chat_lbl}"))
+                            .child(
+                                div()
+                                    .text_color(pal.text_muted)
+                                    .child(formatting::format_chat_list_time(m.ts)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .text_color(pal.text_primary)
+                            .child(formatting::strip_mention_markers(
+                                &app.resolve_message_body(&m.body),
+                            )),
+                    ),
+            );
+        }
+    }
+
+    detail_pane_shell(
+        "icons/starred.svg",
+        "Starred messages",
+        "Saved messages across all conversations · Click to jump directly to message",
+        rows,
+        pal,
     )
-    .width(Length::Fill)
-    .padding(18)
-    .style(move |_| surface_card(pal))
-    .into()
 }
 
-fn surface_card(pal: Palette) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(pal.bg_list)),
-        border: Border {
-            color: pal.border_subtle,
-            width: 1.0,
-            radius: 12.0.into(),
-        },
-        ..Default::default()
-    }
+// ============================================================================
+// Shared Right-Pane Shell & Helpers
+// ============================================================================
+
+fn detail_pane_shell(
+    icon_path: &'static str,
+    title: &str,
+    subtitle: &str,
+    body: impl IntoElement,
+    pal: Palette,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .h_full()
+        .bg(pal.bg_app)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(24.0))
+                .py(px(16.0))
+                .bg(pal.bg_chrome)
+                .border_b_1()
+                .border_color(pal.border_hairline)
+                .child(svg().path(icon_path).size(px(22.0)).text_color(pal.accent))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(20.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(pal.text_primary)
+                                .child(title.to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(pal.text_muted)
+                                .child(subtitle.to_string()),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .id("eco_detail_scroll")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .overflow_y_scroll()
+                .items_center()
+                .p(px(24.0))
+                .child(div().w_full().max_w(px(820.0)).child(body)),
+        )
+        .into_any_element()
 }
 
-fn inner_surface(pal: Palette) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(pal.bg_card_inner)),
-        border: Border {
-            color: pal.border_subtle,
-            width: 1.0,
-            radius: 10.0.into(),
-        },
-        ..Default::default()
-    }
+fn icon_btn(
+    id: impl Into<SharedString>,
+    icon_path: &'static str,
+    pal: Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id.into())
+        .p(px(8.0))
+        .rounded_full()
+        .bg(pal.bg_chrome)
+        .border_1()
+        .border_color(pal.border_hairline)
+        .cursor_pointer()
+        .hover(|s| s.bg(pal.bg_hover))
+        .on_click(on_click)
+        .child(
+            svg()
+                .path(icon_path)
+                .size(px(16.0))
+                .text_color(pal.text_secondary),
+        )
+        .into_any_element()
 }
 
-fn primary_btn(pal: Palette, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => Color { a: 0.88, ..pal.accent },
-        _ => pal.accent,
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: pal.on_accent,
-        border: Border {
-            radius: 8.0.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    }
-}
-
-fn subtle_btn(pal: Palette, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => pal.bg_hover,
-        _ => pal.bg_chrome,
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: pal.text_primary,
-        border: Border {
-            color: pal.border_subtle,
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
-fn input_style(pal: Palette, status: text_input::Status) -> text_input::Style {
-    text_input::Style {
-        background: Background::Color(pal.bg_chrome),
-        border: Border {
-            color: if matches!(status, text_input::Status::Focused) {
-                pal.accent
-            } else {
-                pal.border_subtle
-            },
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        icon: pal.text_muted,
-        placeholder: pal.text_muted,
-        value: pal.text_primary,
-        selection: pal.accent_dim,
+/// Shared clean button helper retained for `modals.rs`, `overlays.rs`, and `right_drawer.rs`.
+pub fn pill_btn(
+    id: impl Into<SharedString>,
+    label: &str,
+    primary: bool,
+    pal: Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    if primary {
+        primary_btn(id, label, pal, on_click)
+    } else {
+        subtle_btn(id, label, pal, on_click)
     }
 }

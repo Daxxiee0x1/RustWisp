@@ -3,12 +3,23 @@
 mod accounts;
 mod anim_media;
 mod audio_engine;
+#[cfg(test)]
+mod benchmarks;
+mod chat_settings;
 mod emoji_sprites;
 mod file_preview;
 mod formatting;
+mod gpui_image;
 mod image_editor;
 mod media_cache;
+mod memory;
+mod message_text;
 mod os_integration;
+mod preview_layout;
+mod profile;
+mod runtime;
+mod status;
+mod sticker;
 mod store;
 mod tray;
 mod types;
@@ -18,16 +29,10 @@ mod voip_audio;
 mod voip_video;
 mod wa_bridge;
 
-use anyhow::Context;
+use gpui::{
+    App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+};
 use std::path::PathBuf;
-
-const APP_ICON_PNG: &[u8] = include_bytes!("../assets/rustwisp.png");
-
-fn load_app_icon() -> Option<iced::window::Icon> {
-    let decoded = ::image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
-    let (w, h) = decoded.dimensions();
-    iced::window::icon::from_rgba(decoded.into_raw(), w, h).ok()
-}
 
 fn app_data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -46,13 +51,6 @@ fn app_data_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
         let home_path = PathBuf::from(home);
         let dir = home_path.join("Library/Application Support/RustWisp");
-        let legacy = home_path.join(".local/share/wa-native-rust");
-        if !dir.exists() && legacy.exists() {
-            if let Some(parent) = dir.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::rename(&legacy, &dir);
-        }
         let _ = std::fs::create_dir_all(&dir);
         return dir;
     }
@@ -61,10 +59,6 @@ fn app_data_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
         let home_path = PathBuf::from(home);
         let dir = home_path.join(".local/share/rustwisp");
-        let legacy = home_path.join(".local/share/wa-native-rust");
-        if !dir.exists() && legacy.exists() {
-            let _ = std::fs::rename(&legacy, &dir);
-        }
         let _ = std::fs::create_dir_all(&dir);
         return dir;
     }
@@ -72,65 +66,62 @@ fn app_data_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
+struct Loading(&'static str);
+
+impl Render for Loading {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        gpui::div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgb(0x161717))
+            .text_color(gpui::rgb(0xf0f2f5))
+            .child(self.0)
+    }
+}
+
 fn main() -> anyhow::Result<()> {
-    // Prefer integrated low-power GPU adapter unless user explicitly overrides it,
-    // avoiding discrete-GPU spin-up (+100 MB VRAM/RAM and 5-15W idle draw).
-    if std::env::var_os("WGPU_POWER_PREF").is_none() {
-        // SAFETY: Called once at process start before any background threads are spawned.
-        unsafe {
-            std::env::set_var("WGPU_POWER_PREF", "low");
-        }
-    }
-    // On Windows, jump straight to native DX12 unless overridden - skips Vulkan ICD & OpenGL
-    // driver probing which otherwise adds 400-1200ms to cold startup before the first frame.
-    #[cfg(target_os = "windows")]
-    if std::env::var_os("WGPU_BACKEND").is_none() {
-        // SAFETY: Called once at process start before any background threads are spawned.
-        unsafe {
-            std::env::set_var("WGPU_BACKEND", "dx12");
-        }
-    }
+    let startup = profile::Timer::new("startup_to_root");
+    Application::new()
+        .with_assets(ui::assets::RustWispAssets)
+        .run(move |cx: &mut App| {
+            ui::text_input::bind_text_input_keys(cx);
+            ui::app::bind_app_keys(cx);
 
-    let root_data_dir = app_data_dir();
-    let registry = accounts::AccountRegistry::load_or_init(&root_data_dir);
-    let active_paths = registry.paths_for(&root_data_dir, &registry.active_id);
-
-    let db = store::sqlite::LocalStore::open(&active_paths.messages_db)
-        .context("failed to initialize local SQLite WAL store")?;
-    let initial_settings = db.load_settings();
-    let initial_poll_secrets = db.load_poll_secrets();
-    let wa_handle = wa_bridge::spawn_whatsapp_worker(
-        active_paths.session_db.clone(),
-        active_paths.media_dir.clone(),
-        initial_settings.auto_download_config(),
-        initial_poll_secrets,
-        initial_settings.link_platform_mode,
-    );
-
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut win_settings = iced::window::Settings {
-        size: iced::Size::new(1340.0, 840.0),
-        icon: load_app_icon(),
-        exit_on_close_request: false,
-        ..Default::default()
-    };
-    #[cfg(target_os = "linux")]
-    {
-        win_settings.platform_specific.application_id = "rustwisp".to_string();
-    }
-
-    iced::application(
-        "RustWisp",
-        ui::app::WaDesktopApp::update,
-        ui::app::WaDesktopApp::view,
-    )
-    .subscription(ui::app::WaDesktopApp::subscription)
-    .theme(ui::app::WaDesktopApp::theme)
-    .window(win_settings)
-    .run_with(move || {
-        ui::app::WaDesktopApp::new(db, wa_handle, root_data_dir, registry, active_paths)
-    })
-    .context("iced native desktop runtime exited with error")?;
+            let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
+            let _ = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("RustWisp - Native Rust Desktop Messenger".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let loading = cx.new(|_| Loading("Opening RustWisp…"));
+                    let view = loading.clone();
+                    window.spawn(cx, async move |cx| {
+                        let data = cx.background_executor().spawn(async { ui::app::Startup::load(app_data_dir()) }).await;
+                        let _ = cx.update(move |window, cx| {
+                            match data {
+                                Ok(data) => {
+                                    window.replace_root(cx, |window, cx| ui::app::WaGpuiApp::new(data, window, cx));
+                                    drop(startup);
+                                }
+                                Err(_) => view.update(cx, |view,cx| {
+                                    view.0 = "Could not open local storage. Check permissions and free disk space, then restart.";
+                                    cx.notify();
+                                }),
+                            }
+                        });
+                    }).detach();
+                    loading
+                },
+            ).expect("Could not open RustWisp window");
+            cx.activate(true);
+        });
 
     Ok(())
 }

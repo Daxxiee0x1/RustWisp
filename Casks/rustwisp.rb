@@ -1,9 +1,9 @@
 cask "rustwisp" do
   arch arm: "arm64", intel: "x64"
 
-  version "1.0.1"
-  sha256 arm:   "174ccd84ebd9c7122df7ec2f836a3cf0e3be8648535d46213e5f70a054572f0b",
-         intel: "3bece8bf34e8543ccdd0ec30b735bbfdbf1c36312c6ac59d8247a746f3a3b54f"
+  version "1.0.3"
+  sha256 arm:   "${MAC_ARM_SHA}",
+         intel: "${MAC_X64_SHA}"
 
   url "https://github.com/Daxxiee0x1/RustWisp/releases/download/v#{version}/RustWisp-macos-#{arch}.dmg"
   name "RustWisp"

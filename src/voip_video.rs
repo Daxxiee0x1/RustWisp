@@ -6,19 +6,39 @@
 use crate::types::VoipVideoSourceMode;
 use crate::wa_bridge::WaEvent;
 use anyhow::{Result, anyhow};
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "linux",
+    feature = "voip-camera"
+))]
+use openh264::OpenH264API;
 use openh264::decoder::Decoder;
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", feature = "voip-camera"))]
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "linux",
+    feature = "voip-camera"
+))]
 use openh264::encoder::{
     BitRate, Encoder, EncoderConfig, FrameRate, Profile, RateControlMode, SpsPpsStrategy, UsageType,
 };
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", feature = "voip-camera"))]
-use openh264::formats::{RgbaSliceU8, YUVBuffer};
 use openh264::formats::YUVSource;
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", feature = "voip-camera"))]
-use openh264::OpenH264API;
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "linux",
+    feature = "voip-camera"
+))]
+use openh264::formats::{RgbaSliceU8, YUVBuffer};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", feature = "voip-camera"))]
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "linux",
+    feature = "voip-camera"
+))]
 use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
 use whatsapp_rust::async_channel;
@@ -34,26 +54,57 @@ const CAMERA_TARGET_H: usize = 720;
 const SCREEN_TARGET_W: usize = 1280;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 const SCREEN_TARGET_H: usize = 720;
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", feature = "voip-camera"))]
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "linux",
+    feature = "voip-camera"
+))]
 const LOCAL_PIP_W: u32 = 320;
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", feature = "voip-camera"))]
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "linux",
+    feature = "voip-camera"
+))]
 const LOCAL_PIP_H: u32 = 180;
 
-/// Spawns a `VideoSink` that decodes incoming peer H.264 Annex-B frames into RGBA and forwards
-/// the latest frame to the UI via non-blocking `try_send` (never piles up frame RAM).
+/// Spawns a `VideoSink` that decodes incoming 1:1 & multi-participant group H.264 Annex-B frames
+/// into RGBA (one bounded `openh264::Decoder` per active remote participant) and forwards frames
+/// keyed by `participant_jid` via non-blocking `try_send`.
 pub fn spawn_remote_video_sink(
     event_tx: mpsc::Sender<WaEvent>,
 ) -> async_channel::Sender<VideoFrame> {
-    let (tx, rx) = async_channel::bounded::<VideoFrame>(4);
+    let (tx, rx) = async_channel::bounded::<VideoFrame>(12);
     std::thread::spawn(move || {
-        let Ok(mut decoder) = Decoder::new() else {
-            return;
-        };
+        let mut decoders: std::collections::HashMap<String, Decoder> =
+            std::collections::HashMap::new();
         let mut rgba_scratch = Vec::<u8>::new();
         while let Ok(frame) = rx.recv_blocking() {
             if frame.data.is_empty() {
                 continue;
             }
+            let participant_jid = frame
+                .sender
+                .as_ref()
+                .map(ToString::to_string)
+                .or_else(|| frame.device.as_ref().map(ToString::to_string))
+                .or_else(|| frame.pid.map(|p| format!("pid:{p}")))
+                .unwrap_or_else(|| "peer".to_string());
+            if !decoders.contains_key(&participant_jid) {
+                if decoders.len() >= 12 {
+                    if let Some(evict) = decoders.keys().next().cloned() {
+                        decoders.remove(&evict);
+                    }
+                }
+                let Ok(dec) = Decoder::new() else {
+                    continue;
+                };
+                decoders.insert(participant_jid.clone(), dec);
+            }
+            let Some(decoder) = decoders.get_mut(&participant_jid) else {
+                continue;
+            };
             if let Ok(Some(yuv)) = decoder.decode(&frame.data) {
                 let (w, h) = yuv.dimensions();
                 if w == 0 || h == 0 {
@@ -62,8 +113,10 @@ pub fn spawn_remote_video_sink(
                 let need = w * h * 4;
                 rgba_scratch.resize(need, 0);
                 yuv.write_rgba8(&mut rgba_scratch[..need]);
-                let (dw, dh, out_rgba) = downscale_rgba(&rgba_scratch[..need], w as u32, h as u32, MAX_REMOTE_EDGE);
+                let (dw, dh, out_rgba) =
+                    downscale_rgba(&rgba_scratch[..need], w as u32, h as u32, MAX_REMOTE_EDGE);
                 let _ = event_tx.try_send(WaEvent::CallVideoFrame {
+                    participant_jid,
                     width: dw,
                     height: dh,
                     rgba: out_rgba,
@@ -123,9 +176,9 @@ fn spawn_camera_source(
     stop_flag: Arc<AtomicBool>,
     event_tx: mpsc::Sender<WaEvent>,
 ) -> Result<async_channel::Receiver<Vec<u8>>> {
+    use nokhwa::Camera;
     use nokhwa::pixel_format::RgbAFormat;
     use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
-    use nokhwa::Camera;
 
     let requested =
         RequestedFormat::new::<RgbAFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
@@ -544,22 +597,33 @@ fn downscale_rgba(rgba: &[u8], w: u32, h: u32, max_edge: u32) -> (u32, u32, Vec<
     let nw = (((w as f32 * scale).round() as u32) & !1).max(2);
     let nh = (((h as f32 * scale).round() as u32) & !1).max(2);
     let mut out = vec![0u8; (nw * nh * 4) as usize];
-    blit_box_bilinear_rgba(rgba, w as usize, h as usize, &mut out, nw as usize, nh as usize);
+    blit_box_bilinear_rgba(
+        rgba,
+        w as usize,
+        h as usize,
+        &mut out,
+        nw as usize,
+        nh as usize,
+    );
     (nw, nh, out)
 }
 
 /// Aspect-ratio-preserving box/bilinear downscale into a fixed `dw x dh` frame with dark
 /// letterboxing so desktop UI text and camera faces stay sharp and never stretch or alias.
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", feature = "voip-camera"))]
-fn blit_fit_bilinear_rgba(
-    src: &[u8],
-    sw: usize,
-    sh: usize,
-    dst: &mut [u8],
-    dw: usize,
-    dh: usize,
-) {
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh * 4 || dst.len() < dw * dh * 4 {
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "linux",
+    feature = "voip-camera"
+))]
+fn blit_fit_bilinear_rgba(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], dw: usize, dh: usize) {
+    if sw == 0
+        || sh == 0
+        || dw == 0
+        || dh == 0
+        || src.len() < sw * sh * 4
+        || dst.len() < dw * dh * 4
+    {
         return;
     }
     if sw == dw && sh == dh {
@@ -583,15 +647,14 @@ fn blit_fit_bilinear_rgba(
     blit_box_bilinear_subrect(src, sw, sh, dst, dw, off_x, off_y, fit_w, fit_h);
 }
 
-fn blit_box_bilinear_rgba(
-    src: &[u8],
-    sw: usize,
-    sh: usize,
-    dst: &mut [u8],
-    dw: usize,
-    dh: usize,
-) {
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh * 4 || dst.len() < dw * dh * 4 {
+fn blit_box_bilinear_rgba(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], dw: usize, dh: usize) {
+    if sw == 0
+        || sh == 0
+        || dw == 0
+        || dh == 0
+        || src.len() < sw * sh * 4
+        || dst.len() < dw * dh * 4
+    {
         return;
     }
     blit_box_bilinear_subrect(src, sw, sh, dst, dw, 0, 0, dw, dh);

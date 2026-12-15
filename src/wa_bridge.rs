@@ -1,18 +1,23 @@
+#![allow(dead_code)]
+mod settings;
+use crate::chat_settings::{ChatSetting, Permission};
 use crate::formatting;
 use crate::media_cache;
 use crate::types::{
     AccountKind, ActiveCallState, AiModeItem, AutoDownloadConfig, BotDirectoryItem,
-    BusinessCategoryItem, BusinessLabel,
+    BotProfileDetail, BroadcastCampaignItem, BusinessCategoryItem, BusinessLabel,
     BusinessProfileInfo, CallBubbleData, CallLinkPreviewData, CallLogEntry, CatalogCollection,
-    CatalogProduct, ChannelItem, ChannelPost, ChatActivityKind, CommentMeta, CommunityItem,
-    CommunitySubgroupItem, ContactCardData, DirectoryChannelItem, EventData, GroupInfoData,
-    GroupInviteCardData, GroupInvitePreviewData, GroupJoinRequest, GroupMemberInfo,
-    IncomingCallOffer, LinkPlatformMode,
-    InteractiveCardData, Jid, LinkPreviewData, LiveLocationData, LocationData, MediaAttachment,
-    MediaKind, MessageDirection, MessageId, MessageStatus, OrderCardData, OrderSummary,
-    PinDurationChoice, PollData, PollOptionData, PrivacyAudience, ProductCardData, ReplyQuote,
-    ReportedGroupMessageItem, RichMessagePayload, StatusAudience, StatusFont, StatusUpdateItem,
-    ViewOnceDownloadMeta, VoipVideoSourceMode,
+    CatalogProduct, ChannelCategoryPreview, ChannelEnforcementItem, ChannelItem, ChannelPost,
+    ChatActivityKind, ChatAssignmentItem, CommentMeta, CommunityItem, CommunitySubgroupItem,
+    ContactCardData, CrmCustomerProfile, CtwaAdPageItem, CtwaReachEstimate, DirectoryChannelItem,
+    EventData, GroupInfoData, GroupInviteCardData, GroupInvitePreviewData, GroupJoinRequest,
+    GroupMemberInfo, IncomingCallOffer, InteractiveCardData, InteractiveReplyKind, Jid,
+    LinkPlatformMode, LinkPreviewData, LiveLocationData, LocationData, MediaAttachment, MediaKind,
+    MessageDirection, MessageId, MessageStatus, OrderCardData, OrderSummary, PinDurationChoice,
+    PollData, PollOptionData, PrivacyAudience, ProductCardData, ReplyQuote,
+    ReportedGroupMessageItem, RichMessagePayload, SharableEventItem, SmartReplySuggestion,
+    StatusAudience, StatusFont, StatusUpdateItem, TeamInviteItem, ViewOnceDownloadMeta,
+    VoipVideoSourceMode,
 };
 use crate::voip_audio;
 use crate::voip_video;
@@ -27,8 +32,8 @@ use tokio::sync::mpsc;
 use whatsapp_rust::download::{DownloadParams, Downloadable, MediaType};
 use whatsapp_rust::http::HttpRequest;
 use whatsapp_rust::media::{
-    audio_message, document_message, image_message, video_message, AudioOptions, DocumentOptions,
-    ImageOptions, VideoOptions,
+    AudioOptions, DocumentOptions, ImageOptions, VideoOptions, audio_message, document_message,
+    image_message, video_message,
 };
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
@@ -37,30 +42,29 @@ use whatsapp_rust::wacore::iq::privacy::{
     DisallowedListAction, DisallowedListUpdate, DisallowedListUserEntry, PrivacyCategory,
     PrivacyValue,
 };
+use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore::types::call::{CallAction, IncomingCall};
 use whatsapp_rust::wacore::types::events::UnavailableType;
 use whatsapp_rust::wacore::types::group_call::CallLinkMedia;
 use whatsapp_rust::wacore::types::presence::ReceiptType;
 use whatsapp_rust::wacore::types::spam_report::{SpamFlow, SpamReportRequest};
-use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore::voip_control::{CallEvent, VideoFecConfig};
+use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::{
-    schemas, AppStateResyncMode, BusinessHourMode, BusinessHoursConfig, BusinessHoursUpdate,
+    AppStateResyncMode, BusinessHourMode, BusinessHoursConfig, BusinessHoursUpdate,
     BusinessProfileUpdate, CacheConfig, CacheEntryConfig, CatalogOptions, ChatActivity, ChatLabel,
     ChatTheme, ClearChatOptions, CollectionOptions, CoverPhotoUpload, CreateCommunityOptions,
-    DayOfWeek,
-    EditOptions, EventCreationParams, EventResponseType, GroupCreateOptions, GroupDescription,
-    GroupParticipantOptions, GroupSubject, MediaRetryResult, MediaReuploadRequest, MemberAddMode,
-    MembershipApprovalMode, MexDoc, MexRequest, NewsletterRole, NewsletterVerification, PinDuration,
-    PollVoteCiphertext,
-    PresenceStatus, PreviousDescription, ProfilePictureRequest, ProfilePictureTarget,
-    ProfilePictureType, ReceiptVisibility, RevokeType, SecurityCodeVersion, SendOptions,
-    SendRequest, StarredMessages, StatusPrivacySetting, StatusSendOptions, TextStatusExpiry,
-    UploadOptions, UsernameLookup, WAPatchName,
+    DayOfWeek, EditOptions, EventCreationParams, EventResponseType, GroupCreateOptions,
+    GroupDescription, GroupHierarchy, GroupParticipantOptions, GroupSubject, MediaRetryResult,
+    MediaReuploadRequest, MemberAddMode, MembershipApprovalMode, MexDoc, MexRequest,
+    NewsletterRole, NewsletterVerification, PinDuration, PollVoteCiphertext, PresenceStatus,
+    PreviousDescription, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
+    ReceiptVisibility, RevokeType, SecurityCodeVersion, SendOptions, SendRequest, StarredMessages,
+    StatusPrivacySetting, StatusSendOptions, TextStatusExpiry, UploadOptions, UsernameLookup,
+    WAPatchName, schemas,
 };
 
-const MAX_AUTO_DOWNLOAD_BYTES: u64 = 25 * 1024 * 1024;
-const MAX_VIEW_ONCE_AUTO_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+use crate::runtime::AUTO_MEDIA_LIMIT as MAX_AUTO_DOWNLOAD_BYTES;
 const MAX_DOWNLOAD_CACHE_ENTRIES: usize = 96;
 
 #[derive(Clone)]
@@ -86,6 +90,11 @@ fn extract_direct_path_from_url(url: &str) -> Option<String> {
 /// Ensures `direct_path` is populated from `url` when a message (common on View-Once / tablet sync)
 /// carries an HTTPS CDN URL without an explicit `direct_path`.
 fn normalize_media_direct_path(base: &mut wa::Message) {
+    if let Some(m) = base.sticker_message.as_option_mut()
+        && m.direct_path.as_deref().is_none_or(str::is_empty)
+    {
+        m.direct_path = m.url.as_deref().and_then(extract_direct_path_from_url);
+    }
     if let Some(m) = base.image_message.as_option_mut() {
         if m.direct_path.as_deref().unwrap_or("").is_empty() {
             if let Some(dp) = m.url.as_deref().and_then(extract_direct_path_from_url) {
@@ -133,11 +142,26 @@ fn media_type_for_kind(kind: MediaKind) -> MediaType {
     }
 }
 
-async fn download_from_view_once_meta(
+async fn stream_media(
+    client: &whatsapp_rust::Client,
+    source: &dyn Downloadable,
+    directory: &Path,
+) -> Result<tempfile::NamedTempFile, String> {
+    std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+    let temp = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
+    let writer = temp.reopen().map_err(|e| e.to_string())?;
+    // Do not expose partially downloaded content before authentication succeeds.
+    client.download_to_writer(source, writer, Default::default()).await.map_err(|e| e.to_string())?;
+    Ok(temp)
+}
+
+async fn download_from_descriptor(
     client: &whatsapp_rust::Client,
     meta: &ViewOnceDownloadMeta,
     kind: MediaKind,
-) -> Result<Vec<u8>, String> {
+    directory: &Path,
+    refreshed: bool,
+) -> Result<tempfile::NamedTempFile, String> {
     let dp = meta
         .direct_path
         .as_deref()
@@ -145,19 +169,21 @@ async fn download_from_view_once_meta(
         .map(ToOwned::to_owned)
         .or_else(|| meta.url.as_deref().and_then(extract_direct_path_from_url))
         .ok_or_else(|| "missing direct_path and CDN URL".to_string())?;
-    let params = DownloadParams::encrypted(
-        dp,
-        &meta.media_key,
-        &meta.file_sha256,
-        &meta.file_enc_sha256,
-        meta.file_length,
-        media_type_for_kind(kind),
-    )
+    let params = if refreshed {
+        // Phone re-uploads can change the ciphertext hash, but not the plaintext.
+        DownloadParams::reupload(dp, &meta.media_key, &meta.file_sha256, meta.file_length, media_type_for_kind(kind))
+    } else {
+        DownloadParams::encrypted(
+            dp,
+            &meta.media_key,
+            &meta.file_sha256,
+            &meta.file_enc_sha256,
+            meta.file_length,
+            media_type_for_kind(kind),
+        )
+    }
     .map_err(|e| format!("invalid media metadata: {e}"))?;
-    client
-        .download(&params as &dyn Downloadable, Default::default())
-        .await
-        .map_err(|e| e.to_string())
+    stream_media(client, &params, directory).await
 }
 
 /// Strips bulky embedded JPEG thumbnails before retaining a media proto for on-demand downloads.
@@ -167,6 +193,9 @@ fn strip_thumbnails_for_cache(mut msg: wa::Message) -> wa::Message {
     }
     if let Some(vid) = msg.video_message.as_option_mut() {
         vid.jpeg_thumbnail = None;
+    }
+    if let Some(ptv) = msg.ptv_message.as_option_mut() {
+        ptv.jpeg_thumbnail = None;
     }
     if let Some(doc) = msg.document_message.as_option_mut() {
         doc.jpeg_thumbnail = None;
@@ -187,6 +216,80 @@ fn format_error_chain(err: &dyn StdError) -> String {
     parts.join(": ")
 }
 
+/// Pure-Rust standard/URL-safe Base64 decoder (zero extra dependencies) used to decode
+/// 32-byte `filehash` keys on `Event::FavoriteStickerUpdate`.
+fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn sticker_cache_filename(filehash: &str) -> String {
+    let safe = filehash.trim_end_matches('=').replace('/', "_").replace('+', "-");
+    format!("stk_{safe}.webp")
+}
+
+async fn download_encrypted_sticker_to_dir(
+    client: &whatsapp_rust::Client,
+    stickers_dir: &Path,
+    filehash: &str,
+    direct_path: Option<&str>,
+    url: Option<&str>,
+    media_key: &[u8],
+    file_sha256: &[u8],
+    file_enc_sha256: &[u8],
+    file_length: u64,
+) -> Option<PathBuf> {
+    let _ = std::fs::create_dir_all(stickers_dir);
+    let target_path = stickers_dir.join(sticker_cache_filename(filehash));
+    if file_length > 8 * 1024 * 1024 { return None; }
+    if crate::sticker::original(&target_path).is_some_and(|(hash, _)| hash == filehash) {
+        return Some(target_path);
+    }
+    let dp = direct_path
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| url.and_then(extract_direct_path_from_url))?;
+    let params = DownloadParams::encrypted(
+        dp,
+        media_key,
+        file_sha256,
+        file_enc_sha256,
+        file_length,
+        MediaType::Sticker,
+    )
+    .ok()?;
+    let bytes = client
+        .download(&params as &dyn Downloadable, Default::default())
+        .await
+        .ok()?;
+    if crate::sticker::metadata(&bytes).is_none() || crate::sticker::filehash(&bytes) != filehash {
+        return None;
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(stickers_dir).ok()?;
+    std::io::Write::write_all(&mut temp, &bytes).ok()?;
+    temp.persist(&target_path).ok()?;
+    Some(target_path)
+}
+
 #[derive(Debug, Clone)]
 pub struct SyncedChat {
     pub jid: Jid,
@@ -197,12 +300,26 @@ pub struct SyncedChat {
     pub pinned: bool,
     pub archived: bool,
     pub muted_until: i64,
+    pub locked: bool,
+    pub ephemeral_secs: Option<u32>,
     pub messages: Vec<SyncedMessage>,
+    pub partial: bool,
+}
+
+async fn deliver_history(
+    tx: &mpsc::Sender<WaEvent>,
+    slots: &Arc<tokio::sync::Semaphore>,
+    batch: &mut Vec<SyncedChat>,
+) -> bool {
+    // Backpressure belongs to history only; live receipts and calls still have queue space.
+    let Ok(slot) = slots.clone().acquire_owned().await else { return false };
+    tx.send(WaEvent::HistoryBatch(std::mem::take(batch), Some(Arc::new(slot)))).await.is_ok()
 }
 
 #[derive(Debug, Clone)]
 pub struct SyncedMessage {
     pub id: MessageId,
+    pub reactions: Vec<crate::types::MessageReaction>,
     pub chat_jid: Jid,
     pub sender: String,
     pub direction: MessageDirection,
@@ -235,6 +352,10 @@ pub enum PrivacySettingField {
 
 #[derive(Debug, Clone)]
 pub enum WaEvent {
+    StickerSent { filehash: String, local_path: PathBuf },
+    StickerSearchResults {
+        chat: Jid, request: u64, paths: Vec<PathBuf>, more: Option<usize>, error: Option<String>,
+    },
     Connecting,
     QrCode {
         code: String,
@@ -247,6 +368,7 @@ pub enum WaEvent {
     Connected {
         account_kind: AccountKind,
         own_jid: Option<String>,
+        own_lid: Option<String>,
         push_name: String,
     },
     LoggedOut,
@@ -277,7 +399,13 @@ pub enum WaEvent {
         forwarded: bool,
         rich: RichMessagePayload,
     },
+    ReactionFailed {
+        chat_jid: Jid,
+        target_id: MessageId,
+        reason: String,
+    },
     ReactionReceived {
+        incoming: bool,
         chat_jid: Jid,
         target_id: MessageId,
         sender_jid: String,
@@ -292,6 +420,7 @@ pub enum WaEvent {
         chat_jid: Jid,
         target_id: MessageId,
     },
+    ReadElsewhere { chat_jid: Jid, ids: Vec<String> },
     ReceiptUpdate {
         chat_jid: Jid,
         message_ids: Vec<MessageId>,
@@ -350,7 +479,7 @@ pub enum WaEvent {
         pinned: Option<bool>,
         archived: Option<bool>,
         muted_until: Option<i64>,
-        mark_read: Option<bool>,
+        mark_read: Option<(bool, i64)>,
         deleted: bool,
         cleared: bool,
     },
@@ -391,7 +520,7 @@ pub enum WaEvent {
     CatalogLoaded(Vec<CatalogProduct>),
     CollectionsLoaded(Vec<CatalogCollection>),
     OrderLoaded(OrderSummary),
-    GroupInfoLoaded(GroupInfoData),
+    GroupInfoLoaded(u64, GroupInfoData),
     GroupInviteLinkLoaded {
         jid: String,
         link: String,
@@ -400,9 +529,16 @@ pub enum WaEvent {
         jid: String,
         requests: Vec<GroupJoinRequest>,
     },
+    GroupJoinRequestHandled {
+        jid: String,
+        member_jid: String,
+        approved: bool,
+    },
     ChannelsLoaded(Vec<ChannelItem>),
     ChannelsError(String),
     ChannelPostsLoaded {
+        next: Option<u64>,
+        serial: u64,
         jid: String,
         posts: Vec<ChannelPost>,
         subscribers: Option<u64>,
@@ -414,6 +550,7 @@ pub enum WaEvent {
         local_path: PathBuf,
     },
     ChannelPostsError {
+        serial: u64,
         jid: String,
         error: String,
     },
@@ -456,6 +593,21 @@ pub enum WaEvent {
     OwnUsernameLoaded(Option<String>),
     BotsLoaded(Vec<BotDirectoryItem>),
     StatusUpdateReceived(StatusUpdateItem),
+    StatusPublished {
+        item: StatusUpdateItem,
+        recipients: Vec<String>,
+    },
+    StatusRevoked(String),
+    StatusLiked {
+        id: String,
+        liked: bool,
+    },
+    StatusViewerLike {
+        id: String,
+        viewer: String,
+        ts: i64,
+        liked: bool,
+    },
     PhoneCheckResult {
         phone: String,
         registered: bool,
@@ -471,6 +623,10 @@ pub enum WaEvent {
     ContactsDiscovered(Vec<(String, String, String)>),
     /// Address-book saved contacts `(key_user_or_lid, phone_digits, saved_name)` from App State ContactUpdate / SaveContact.
     SavedContactsDiscovered(Vec<(String, String, String)>),
+    MediaFailed {
+        chat_jid: Jid,
+        id: MessageId,
+    },
     MediaDownloaded {
         id: MessageId,
         chat_jid: Jid,
@@ -479,7 +635,11 @@ pub enum WaEvent {
         width: Option<u32>,
         height: Option<u32>,
     },
-    HistoryBatch(Vec<SyncedChat>),
+    HistoryBatch(Vec<SyncedChat>, Option<Arc<tokio::sync::OwnedSemaphorePermit>>),
+    AvatarUnavailable {
+        jid: String,
+        reason: crate::runtime::AvatarFailure,
+    },
     AvatarLoaded {
         jid: String,
         bytes: Vec<u8>,
@@ -506,11 +666,20 @@ pub enum WaEvent {
         paths: Vec<PathBuf>,
     },
     CallVideoFrame {
+        participant_jid: String,
         width: u32,
         height: u32,
         rgba: Vec<u8>,
     },
-    #[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux", feature = "voip-camera")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux",
+            feature = "voip-camera"
+        )),
+        allow(dead_code)
+    )]
     LocalCallVideoFrame {
         width: u32,
         height: u32,
@@ -534,7 +703,6 @@ pub enum WaEvent {
     GroupMembershipChanged {
         jid: String,
         is_participant: bool,
-        is_announcement: Option<bool>,
     },
     MessageSendFailed {
         local_id: MessageId,
@@ -564,12 +732,94 @@ pub enum WaEvent {
         product: Option<CatalogProduct>,
         deleted_id: Option<String>,
     },
+    /// Resolved `(group_jid, subject)` titles fetched from `list_participating()` on connect so first login never shows raw `@g.us` IDs.
+    GroupTitlesResolved(Vec<(String, String)>),
+    /// Discovered `(key_or_lid, phone_digits, username)` tuples for exact `@username` mention rendering.
+    ContactUsernamesDiscovered(Vec<(String, String, String)>),
+    /// Full-resolution image/video/audio file downloaded for a `status@broadcast` item (replacing blurred thumbnails).
+    StatusMediaFailed {
+        status_id: String,
+    },
+    StatusMediaDownloaded {
+        status_id: String,
+        local_path: PathBuf,
+    },
+    SharableEventsLoaded(Vec<SharableEventItem>),
+    CrmCustomersLoaded(Vec<CrmCustomerProfile>),
+    ChatAssignmentSynced(ChatAssignmentItem),
+    TeamInvitesLoaded(Vec<TeamInviteItem>),
+    SmartRepliesLoaded(Vec<SmartReplySuggestion>),
+    BotProfilesLoaded(Vec<BotProfileDetail>),
+    ChannelCategoriesLoaded(Vec<ChannelCategoryPreview>),
+    ChannelEnforcementsLoaded {
+        jid: String,
+        items: Vec<ChannelEnforcementItem>,
+    },
+    BusinessCustomUrlLoaded(String),
+    BusinessPriceTiersLoaded(Vec<String>),
+    CtwaAdPagesLoaded(Vec<CtwaAdPageItem>),
+    CtwaReachLoaded(CtwaReachEstimate),
+    BroadcastCampaignCompleted(BroadcastCampaignItem),
+    KeepChatsArchivedSynced(bool),
+    /// Downloaded & decrypted recent/favorite sticker from phone HistorySync or AppState.
+    SyncedStickerReady {
+        filehash: String,
+        local_path: PathBuf,
+        is_favorite: bool,
+    },
+    RecentStickerRemovedSynced {
+        filehash: String,
+    },
+    MessageDeletedForMeSynced {
+        chat_jid: Jid,
+        message_id: MessageId,
+    },
+    UserStatusMutedSynced {
+        user_jid: String,
+        muted: bool,
+    },
+    ContactRemovedSynced {
+        jid: String,
+    },
+    ContactNumberChangedSynced {
+        old_jid: String,
+        new_jid: String,
+    },
+    DefaultTimerResult(Result<crate::types::DisappearingTimer, String>),
+    ChatSettingChanged {
+        chat_jid: Jid,
+        setting: ChatSetting,
+        author: Option<String>,
+        ts: i64,
+        event_id: String,
+        local: bool,
+    },
+    ChatSettingFailed {
+        chat_jid: Jid,
+        key: &'static str,
+        reason: String,
+    },
+    ChannelLiveUpdateSynced {
+        channel_jid: String,
+        updates: Vec<(u64, Vec<(String, u64)>)>,
+    },
+    BusinessStatusSynced {
+        jid: String,
+        verified_name: Option<String>,
+    },
+    AccountAlert {
+        kind: String,
+        detail: String,
+    },
     Notice(String),
     Error(String),
 }
 
 #[derive(Debug, Clone)]
 pub enum WaCommand {
+    SearchStickers {
+        chat: Jid, request: u64, query: String, offset: usize, api_key: String, directory: PathBuf,
+    },
     StartPhonePairing {
         phone_number: String,
     },
@@ -683,12 +933,13 @@ pub enum WaCommand {
     SendImage {
         local_id: MessageId,
         chat_jid: Jid,
-        path: PathBuf,
+        path: media_cache::UploadPath,
         caption: Option<String>,
         mime_type: Option<String>,
         jpeg_thumbnail: Option<Vec<u8>>,
         view_once: bool,
         ephemeral_secs: u32,
+        hd_quality: bool,
     },
     SendVideo {
         local_id: MessageId,
@@ -703,7 +954,7 @@ pub enum WaCommand {
     SendDocument {
         local_id: MessageId,
         chat_jid: Jid,
-        path: PathBuf,
+        path: media_cache::UploadPath,
         file_name: String,
         mime_type: Option<String>,
         caption: Option<String>,
@@ -729,6 +980,7 @@ pub enum WaCommand {
     },
     SendSticker {
         local_id: MessageId,
+        local_path: Option<PathBuf>,
         chat_jid: Jid,
         webp_bytes: Vec<u8>,
     },
@@ -747,6 +999,7 @@ pub enum WaCommand {
         path: PathBuf,
     },
     DownloadMedia {
+        background: bool,
         message_id: MessageId,
         chat_jid: Jid,
         kind: MediaKind,
@@ -798,9 +1051,7 @@ pub enum WaCommand {
         audience: PrivacyAudience,
         enabled: bool,
     },
-    UpdateDefaultDisappearing {
-        duration_secs: u32,
-    },
+    UpdateDefaultDisappearing(crate::types::DisappearingTimer),
     UpdateOwnProfile {
         push_name: Option<String>,
         about: Option<String>,
@@ -816,15 +1067,13 @@ pub enum WaCommand {
         participant_phones: Vec<String>,
     },
     FetchGroupInfo {
+        serial: u64,
         jid: String,
     },
-    UpdateGroupSubject {
-        jid: String,
-        subject: String,
-    },
-    UpdateGroupDescription {
-        jid: String,
-        description: Option<String>,
+    UpdateChatSetting {
+        chat_jid: Jid,
+        setting: ChatSetting,
+        photo: Option<PathBuf>,
     },
     AddGroupParticipants {
         jid: String,
@@ -846,18 +1095,6 @@ pub enum WaCommand {
     JoinGroupByInvite {
         code: String,
     },
-    SetGroupLocked {
-        jid: String,
-        locked: bool,
-    },
-    SetGroupAnnounce {
-        jid: String,
-        announce: bool,
-    },
-    SetGroupApproval {
-        jid: String,
-        enabled: bool,
-    },
     FetchGroupJoinRequests {
         jid: String,
     },
@@ -868,10 +1105,6 @@ pub enum WaCommand {
     },
     LeaveGroup {
         jid: String,
-    },
-    SetChatDisappearing {
-        chat_jid: Jid,
-        duration_secs: u32,
     },
     SetChatTheme {
         chat_jid: Jid,
@@ -916,6 +1149,8 @@ pub enum WaCommand {
         jid: String,
     },
     FetchChannelPosts {
+        before: Option<u64>,
+        serial: u64,
         jid: String,
     },
     DownloadChannelMedia {
@@ -975,6 +1210,8 @@ pub enum WaCommand {
     PostVideoStatus {
         path: PathBuf,
         caption: Option<String>,
+        thumbnail: Vec<u8>,
+        seconds: u32,
         recipients: Vec<String>,
         audience: StatusAudience,
     },
@@ -1058,36 +1295,9 @@ pub enum WaCommand {
     InviteCallParticipant(String),
     AdmitCallWaitingUser(String),
     DenyCallWaitingUser(String),
-    SetGroupHistory {
-        jid: String,
-        enabled: bool,
-    },
-    UpdateGroupMemberLabel {
-        jid: String,
-        label: String,
-    },
     ReportGroupMessagesToAdmins {
         jid: String,
         message_ids: Vec<String>,
-    },
-    SetGroupPicture {
-        jid: String,
-        jpeg: Vec<u8>,
-    },
-    RemoveGroupPicture {
-        jid: String,
-    },
-    SetGroupLimitSharing {
-        jid: String,
-        enabled: bool,
-    },
-    SetGroupMemberAddMode {
-        jid: String,
-        admins_only: bool,
-    },
-    SetGroupNoFrequentlyForwarded {
-        jid: String,
-        restrict: bool,
     },
     UpdateChannel {
         jid: String,
@@ -1150,7 +1360,7 @@ pub enum WaCommand {
         jid: String,
     },
     FetchAvatarsBatch {
-        jids: Vec<String>,
+        jids: Vec<(String, bool)>,
     },
     ResolveLid {
         jid: String,
@@ -1387,13 +1597,14 @@ pub enum WaCommand {
     FetchBusinessCompliance {
         business_jid: String,
     },
-    #[allow(dead_code)]
     FetchBusinessAddressAutocomplete {
         query: String,
     },
-    MarkChatReadSelfOnly {
+    VisibleReads {
         chat_jid: Jid,
-        message_ids: Vec<String>,
+        batch: Vec<(String, i64, String)>,
+        complete: bool,
+        self_only: bool,
     },
     PostAudioStatus {
         path: PathBuf,
@@ -1403,6 +1614,7 @@ pub enum WaCommand {
     LikeStatus {
         status_id: String,
         sender_jid: String,
+        liked: bool,
     },
     FetchUserInfo {
         jids: Vec<String>,
@@ -1450,6 +1662,146 @@ pub enum WaCommand {
     },
     #[cfg(feature = "passkey")]
     ConfirmPasskey,
+    /// Fetches all participating groups immediately to resolve raw `@g.us` group IDs into real titles.
+    SyncParticipatingGroups,
+    /// Downloads full-resolution image/video/audio media for a Status update (never leaves video/photo blurred).
+    DownloadStatusMedia {
+        status_id: String,
+        kind: MediaKind,
+        mime_type: Option<String>,
+    },
+    /// Sends a DM replying to a contact's Status with a proper `status@broadcast` quote envelope.
+    ReplyToStatus {
+        sender_jid: String,
+        status_id: String,
+        status_preview: String,
+        reply_text: String,
+    },
+    // Tier 1 whatsapp-rust protocol commands (Group Admin, Communities, Events, Channels, Meta AI, Business CRM & Multi-Agent)
+    CancelGroupJoinRequests {
+        jid: String,
+        member_jids: Vec<String>,
+    },
+    RevokeGroupRequestCode {
+        jid: String,
+        member_jid: String,
+    },
+    RemoveGroupParticipantsIncludingLinked {
+        jid: String,
+        member_jids: Vec<String>,
+    },
+    TransferCommunityOwnership {
+        community_jid: String,
+        new_owner_jid: String,
+    },
+    FetchCommunitySubgroupSuggestions {
+        community_jid: String,
+    },
+    CreateSharableEvent {
+        name: String,
+        description: String,
+        location: String,
+        start_ts: i64,
+    },
+    ListSharableEvents,
+    DeleteSharableEvent {
+        event_id: String,
+    },
+    FetchChannelCategories,
+    FetchSimilarChannels {
+        jid: String,
+    },
+    FetchChannelPendingInvites {
+        jid: String,
+    },
+    RevokeChannelAdminInvite {
+        jid: String,
+        user_jid: String,
+    },
+    UpdateChannelAdminProfile {
+        jid: String,
+        display_name: String,
+    },
+    FetchChannelEnforcements {
+        jid: String,
+    },
+    FetchBotProfiles {
+        persona_ids: Vec<String>,
+    },
+    SetUsernameKey {
+        pin: String,
+    },
+    FetchPhoneNumberSharing,
+    AssignChatToAgent {
+        chat_jid: String,
+        agent_id: String,
+        agent_name: String,
+    },
+    FetchTeamInvitations,
+    CreateTeamInvitation {
+        email_or_phone: String,
+        role: String,
+    },
+    RemoveTeamInvitation {
+        invite_id: String,
+    },
+    FetchCrmCustomers,
+    UpsertCrmCustomer(CrmCustomerProfile),
+    DeleteCrmCustomer {
+        jid: String,
+    },
+    CreateCrmCustomField {
+        field_name: String,
+    },
+    FetchSmartComposerReply {
+        chat_jid: String,
+        last_message: String,
+    },
+    FetchBusinessCustomUrl {
+        business_jid: String,
+    },
+    SetBusinessMerchantCompliance {
+        entity_name: String,
+        entity_type: String,
+    },
+    FetchBusinessPriceTiers,
+    FetchCtwaAdPages,
+    FetchCtwaEstimatedReach {
+        budget_cents: u64,
+        duration_days: u32,
+        currency: String,
+    },
+    CreateCtwaAdsIdentity,
+    LaunchMarketingCampaign {
+        name: String,
+        message: String,
+        recipients: Vec<Jid>,
+    },
+    SendLiveLocation {
+        local_id: MessageId,
+        chat_jid: Jid,
+        latitude: f64,
+        longitude: f64,
+        caption: Option<String>,
+        duration_secs: u32,
+    },
+    SendInteractiveReply {
+        local_id: MessageId,
+        chat_jid: Jid,
+        kind: InteractiveReplyKind,
+        selected_id: String,
+        display_text: String,
+    },
+    SetChatAssignmentOpened {
+        chat_jid: String,
+        agent_id: String,
+        opened: bool,
+    },
+    RotateSignedPreKey,
+    SetPresenceUnavailable,
+    UnsubscribePresence {
+        jid: String,
+    },
     Logout,
     LogoutAndShutdown,
 }
@@ -1464,6 +1816,36 @@ fn wipe_session_files(session_db: &Path) {
     for suffix in ["", "-wal", "-shm"] {
         let p = format!("{base}{suffix}");
         let _ = std::fs::remove_file(p);
+    }
+}
+
+fn published_status(
+    id: &str,
+    recipients: &[whatsapp_rust::prelude::Jid],
+    body: String,
+    background_argb: Option<u32>,
+    file: Option<(MediaKind, PathBuf)>,
+) -> WaEvent {
+    WaEvent::StatusPublished {
+        item: StatusUpdateItem {
+            id: id.to_owned(),
+            sender_jid: "You".into(),
+            sender_name: "You".into(),
+            ts: now_unix_secs(),
+            body,
+            background_argb,
+            media: file.map(|(kind, path)| MediaAttachment {
+                kind,
+                local_path: Some(path),
+                thumb_path: None,
+                file_name: None,
+                mime_type: None,
+                file_size: 0,
+                width: None,
+                height: None,
+            }),
+        },
+        recipients: recipients.iter().map(ToString::to_string).collect(),
     }
 }
 
@@ -1494,7 +1876,11 @@ async fn resolve_call_peer_jid(
             if !pn_digits.is_empty() {
                 let _ = tx
                     .send(WaEvent::ContactsDiscovered(vec![
-                        (entry.lid.to_string(), pn_digits.clone(), clean_notify.clone()),
+                        (
+                            entry.lid.to_string(),
+                            pn_digits.clone(),
+                            clean_notify.clone(),
+                        ),
                         (pn_digits.clone(), pn_digits.clone(), clean_notify.clone()),
                     ]))
                     .await;
@@ -1517,6 +1903,32 @@ async fn resolve_call_peer_jid(
     (jid_str, display)
 }
 
+/// Canonicalizes a `@lid` DM JID to its `@s.whatsapp.net` PN JID when a LID->PN mapping exists,
+/// preventing duplicate chats and ensuring AppState actions (`PinUpdate`, `ArchiveUpdate`, etc.)
+/// match the canonical SQLite chat row.
+async fn canonicalize_chat_jid(
+    client: &whatsapp_rust::Client,
+    raw_jid: &whatsapp_rust::prelude::Jid,
+    tx: &mpsc::Sender<WaEvent>,
+) -> String {
+    if raw_jid.is_lid() {
+        if let Ok(Some(entry)) = client.get_lid_pn_entry(raw_jid).await {
+            let pn_digits = entry.phone_number.to_string();
+            if !pn_digits.is_empty() {
+                let _ = tx
+                    .send(WaEvent::ContactsDiscovered(vec![(
+                        entry.lid.to_string(),
+                        pn_digits.clone(),
+                        String::new(),
+                    )]))
+                    .await;
+                return format!("{pn_digits}@s.whatsapp.net");
+            }
+        }
+    }
+    raw_jid.to_string()
+}
+
 fn audience_to_wa(aud: PrivacyAudience) -> PrivacyValue {
     match aud {
         PrivacyAudience::Everyone => PrivacyValue::All,
@@ -1531,6 +1943,118 @@ fn wa_to_audience(val: &PrivacyValue) -> PrivacyAudience {
         PrivacyValue::None => PrivacyAudience::Nobody,
         _ => PrivacyAudience::MyContacts,
     }
+}
+
+struct UploadFile {
+    encrypted: tempfile::NamedTempFile,
+    len: u64,
+}
+
+impl whatsapp_rust::wacore::upload::UploadSource for UploadFile {
+    fn len(&self) -> u64 { self.len }
+
+    fn reader_from(&self, offset: u64) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        use std::io::{Seek, SeekFrom};
+        let mut reader = self.encrypted.reopen()?;
+        reader.seek(SeekFrom::Start(offset))?;
+        Ok(Box::new(reader))
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use whatsapp_rust::wacore::upload::UploadSource;
+
+    #[test]
+    fn retries_do_not_advance_each_others_file_cursor() {
+        let mut encrypted = tempfile::NamedTempFile::new().unwrap();
+        encrypted.write_all(b"abcdef").unwrap();
+        let source = UploadFile { encrypted, len: 6 };
+        let mut first = source.reader_from(0).unwrap();
+        let mut retry = source.reader_from(3).unwrap();
+        let mut bytes = [0; 3];
+        retry.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"def");
+        first.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"abc");
+    }
+}
+
+// Each retry needs an independent cursor. Only ciphertext is staged on disk.
+async fn upload_file(
+    client: &whatsapp_rust::Client,
+    path: &Path,
+    kind: MediaType,
+) -> anyhow::Result<whatsapp_rust::upload::UploadResponse> {
+    let path = path.to_owned();
+    let (source, info) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        anyhow::ensure!(meta.is_file() && meta.len() > 0, "Invalid or empty file");
+        let mut encrypted = tempfile::NamedTempFile::new()?;
+        let info = whatsapp_rust::wacore::upload::encrypt_media_streaming(
+            file, encrypted.as_file_mut(), kind,
+        )?;
+        anyhow::ensure!(info.file_length == meta.len(), "File changed during upload");
+        let len = encrypted.as_file().metadata()?.len();
+        Ok((UploadFile { encrypted, len }, info))
+    }).await??;
+    Ok(client.upload_stream(source, info, kind).await?)
+}
+
+async fn upload_photo(
+    client: &whatsapp_rust::Client,
+    path: &Path,
+    hd: bool,
+    mime: Option<String>,
+    caption: Option<String>,
+    thumbnail: Option<Vec<u8>>,
+    view_once: bool,
+) -> anyhow::Result<wa::Message> {
+    let input = path.to_owned();
+    let need_thumbnail = !view_once && thumbnail.is_none();
+    let photo = tokio::task::spawn_blocking(move || {
+        let _raster = (!hd || need_thumbnail).then(|| crate::memory::RasterPermit::for_file(&input, 2));
+        media_cache::photo_upload(&input, hd, need_thumbnail)
+    }).await?;
+    let (uploaded, mime) = if let Some(jpeg) = photo.compressed {
+        (client.upload(jpeg, MediaType::Image, UploadOptions::default()).await?, "image/jpeg".into())
+    } else {
+        (upload_file(client, path, MediaType::Image).await?,
+         mime.unwrap_or_else(|| crate::types::infer_mime_and_ext(path).0))
+    };
+    let mut opts = ImageOptions::default().with_mimetype(mime);
+    if let Some(cap) = caption.filter(|s| !s.trim().is_empty()) {
+        opts = opts.with_caption(cap);
+    }
+    if !view_once && let Some(bytes) = thumbnail.or(photo.thumbnail) {
+        opts = opts.with_jpeg_thumbnail(bytes);
+    }
+    let mut proto = image_message(uploaded, opts);
+    // ImageOptions in whatsapp-rust 90a60d6b has no dimension setters.
+    if let Some((width, height)) = photo.dimensions
+        && let Some(image) = proto.image_message.as_option_mut()
+    {
+        image.width = Some(width);
+        image.height = Some(height);
+    }
+    Ok(proto)
+}
+
+async fn upload_status_photo(
+    client: &whatsapp_rust::Client,
+    path: &Path,
+) -> anyhow::Result<(whatsapp_rust::upload::UploadResponse, Vec<u8>)> {
+    let input = path.to_owned();
+    // Status::send_image always labels its payload image/jpeg, even for a PNG or WebP source.
+    let (jpeg, thumbnail) =
+        tokio::task::spawn_blocking(move || media_cache::status_photo(&input)).await??;
+    let uploaded = client
+        .upload(jpeg, MediaType::Image, UploadOptions::default())
+        .await?;
+    Ok((uploaded, thumbnail))
 }
 
 pub fn spawn_whatsapp_worker(
@@ -1596,7 +2120,12 @@ pub fn spawn_whatsapp_worker(
                 let ev_extra = event_tx.clone();
                 let media_dir_hist = media_dir.clone();
                 let media_dir_msg = media_dir.clone();
+                let media_dir_extra = media_dir.clone();
                 let auto_dl_msg = Arc::clone(&auto_dl);
+                let network_slots=Arc::new(tokio::sync::Semaphore::new(4));
+                let download_slots=Arc::clone(&network_slots);
+                let downloads=Arc::new(crate::runtime::Downloads::default());
+                let live_downloads=Arc::clone(&downloads);
                 let media_cache_hist = Arc::clone(&media_proto_cache);
                 let media_cache_msg = Arc::clone(&media_proto_cache);
                 let undecrypt_ev = Arc::clone(&undecryptable_cache);
@@ -1666,6 +2195,7 @@ pub fn spawn_whatsapp_worker(
                     });
                 }
 
+                let history_slots = Arc::new(tokio::sync::Semaphore::new(3));
                 let bot = match builder
                     .on_qr_code(move |code, timeout| {
                         let tx = ev_qr.clone();
@@ -1697,6 +2227,7 @@ pub fn spawn_whatsapp_worker(
                             let own_lid = snapshot.lid.clone();
                             let push_name = snapshot.push_name.clone();
                             let own_jid_str = own_jid.as_ref().map(ToString::to_string);
+                            let own_lid_str = own_lid.as_ref().map(ToString::to_string);
                             // Register own LID -> PN + push_name so mentions of our own LID
                             // immediately resolve to name/phone in chat bubbles & notifications.
                             if let (Some(lid), Some(pn)) = (own_lid.as_ref(), own_jid.as_ref()) {
@@ -1759,11 +2290,34 @@ pub fn spawn_whatsapp_worker(
                                 .send(WaEvent::Connected {
                                     account_kind,
                                     own_jid: own_jid_str,
+                                    own_lid: own_lid_str,
                                     push_name,
                                 })
                                 .await;
 
                             let _ = client.presence().set_available().await;
+
+                            // Immediately resolve all participating group subjects & members on connect
+                            // so first-time logins never show raw `120363...@g.us` IDs in the chat list.
+                            {
+                                let client_grp = Arc::clone(&client);
+                                let tx_grp = tx.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(overviews) = client_grp.groups().list_participating().await {
+                                        let mut titles = Vec::with_capacity(overviews.len());
+                                        for ov in overviews {
+                                            let gjid = ov.id.to_string();
+                                            let subj = ov.subject.as_deref().unwrap_or("").trim().to_string();
+                                            if !subj.is_empty() && !subj.ends_with("@g.us") {
+                                                titles.push((gjid, subj));
+                                            }
+                                        }
+                                        if !titles.is_empty() {
+                                            let _ = tx_grp.send(WaEvent::GroupTitlesResolved(titles)).await;
+                                        }
+                                    }
+                                });
+                            }
 
                             // Sync real account privacy settings from WhatsApp servers.
                             if let Ok(resp) = client.fetch_privacy_settings().await {
@@ -1880,6 +2434,8 @@ pub fn spawn_whatsapp_worker(
                     })
                     .on_event_for(
                         &[
+                            EventKind::Disconnected,
+                            EventKind::GroupUpdate,
                             EventKind::Receipt,
                             EventKind::Presence,
                             EventKind::ChatPresence,
@@ -1904,20 +2460,42 @@ pub fn spawn_whatsapp_worker(
                             EventKind::ChatThemeUpdate,
                             EventKind::FavoritesUpdate,
                             EventKind::DisableLinkPreviewsUpdate,
+                            EventKind::UnarchiveChatsSettingUpdate,
                             EventKind::ScheduledMessagePosted,
                             EventKind::NoteEditUpdate,
                             EventKind::MessageLabelAssociationUpdate,
                             EventKind::FavoriteStickerUpdate,
+                            EventKind::RemoveRecentStickerUpdate,
+                            EventKind::DeleteMessageForMeUpdate,
+                            EventKind::UserStatusMuteUpdate,
+                            EventKind::ContactRemoved,
+                            EventKind::ContactNumberChanged,
+                            EventKind::PictureUpdate,
+                            EventKind::NewsletterLiveUpdate,
+                            EventKind::BusinessStatusUpdate,
+                            EventKind::TemporaryBan,
+                            EventKind::StreamReplaced,
+                            EventKind::ClientOutdated,
+                            EventKind::ReachoutTimelockUpdate,
                             EventKind::UndecryptableMessage,
                         ],
                         move |event, client| {
                             let tx = ev_extra.clone();
+                            let media_dir_ev = media_dir_extra.clone();
                             let pending_calls_ev = Arc::clone(&pending_calls_ev);
                             let active_call_ev = Arc::clone(&active_call_ev);
                             let undecrypt_ev = Arc::clone(&undecrypt_ev);
                             async move {
                                 match &*event {
                                     Event::Receipt(r) => {
+                                        if matches!(r.r#type, ReceiptType::ReadSelf | ReceiptType::PlayedSelf) {
+                                            let chat = canonicalize_chat_jid(&client, &r.source.chat, &tx).await;
+                                            let _ = tx.send(WaEvent::ReadElsewhere {
+                                                chat_jid: Jid::new(chat),
+                                                ids: r.message_ids.iter().map(|id| id.as_str().to_owned()).collect(),
+                                            }).await;
+                                            return;
+                                        }
                                         let status = match r.r#type {
                                             ReceiptType::Sent | ReceiptType::Sender => {
                                                 MessageStatus::Sent
@@ -1951,7 +2529,7 @@ pub fn spawn_whatsapp_worker(
                                         let receipt_ts = r.timestamp.as_secs();
                                         let _ = tx
                                             .send(WaEvent::ReceiptUpdate {
-                                                chat_jid: Jid::new(r.source.chat.to_string()),
+                                                chat_jid: Jid::new(canonicalize_chat_jid(&client, &r.source.chat, &tx).await),
                                                 message_ids: ids,
                                                 status,
                                                 participant_jid,
@@ -1959,10 +2537,13 @@ pub fn spawn_whatsapp_worker(
                                             })
                                             .await;
                                     }
+                                    Event::Disconnected(_) => {
+                                        let _ = tx.send(WaEvent::Connecting).await;
+                                    }
                                     Event::Presence(p) => {
                                         let _ = tx
                                             .send(WaEvent::PresenceChanged {
-                                                jid: p.from.to_string(),
+                                                jid: canonicalize_chat_jid(&client, &p.from, &tx).await,
                                                 online: matches!(
                                                     p.status,
                                                     PresenceStatus::Available
@@ -1995,16 +2576,17 @@ pub fn spawn_whatsapp_worker(
                                         }
                                         let _ = tx
                                             .send(WaEvent::ChatStateChanged {
-                                                chat_jid: cp.source.chat.to_string(),
+                                                chat_jid: canonicalize_chat_jid(&client, &cp.source.chat, &tx).await,
                                                 sender: resolved_sender,
                                                 activity,
                                             })
                                             .await;
                                     }
                                     Event::PinUpdate(u) => {
+                                        let canon = canonicalize_chat_jid(&client, &u.jid, &tx).await;
                                         let _ = tx
                                             .send(WaEvent::ChatActionSynced {
-                                                chat_jid: Jid::new(u.jid.to_string()),
+                                                chat_jid: Jid::new(canon),
                                                 pinned: Some(u.action.pinned.unwrap_or(false)),
                                                 archived: None,
                                                 muted_until: None,
@@ -2015,9 +2597,10 @@ pub fn spawn_whatsapp_worker(
                                             .await;
                                     }
                                     Event::ArchiveUpdate(u) => {
+                                        let canon = canonicalize_chat_jid(&client, &u.jid, &tx).await;
                                         let _ = tx
                                             .send(WaEvent::ChatActionSynced {
-                                                chat_jid: Jid::new(u.jid.to_string()),
+                                                chat_jid: Jid::new(canon),
                                                 pinned: None,
                                                 archived: Some(u.action.archived.unwrap_or(false)),
                                                 muted_until: None,
@@ -2041,12 +2624,19 @@ pub fn spawn_whatsapp_worker(
                                         let gjid = gu.group_jid.to_string();
                                         match gu.action.as_ref() {
                                             GroupNotificationAction::Remove { participants, .. } => {
+                                                for participant in participants {
+                                                    for sender in std::iter::once(&participant.jid).chain(participant.phone_number.iter()) {
+                                                        let _ = tx.send(WaEvent::ChatStateChanged {
+                                                            chat_jid: gjid.clone(), sender: sender.to_string(),
+                                                            activity: ChatActivityKind::Idle,
+                                                        }).await;
+                                                    }
+                                                }
                                                 if participants.iter().any(matches_me) {
                                                     let _ = tx
                                                         .send(WaEvent::GroupMembershipChanged {
                                                             jid: gjid,
                                                             is_participant: false,
-                                                            is_announcement: None,
                                                         })
                                                         .await;
                                                 }
@@ -2057,33 +2647,25 @@ pub fn spawn_whatsapp_worker(
                                                         .send(WaEvent::GroupMembershipChanged {
                                                             jid: gjid,
                                                             is_participant: true,
-                                                            is_announcement: None,
                                                         })
                                                         .await;
                                                 }
                                             }
-                                            GroupNotificationAction::Announce => {
-                                                let _ = tx
-                                                    .send(WaEvent::GroupMembershipChanged {
-                                                        jid: gjid,
-                                                        is_participant: true,
-                                                        is_announcement: Some(true),
-                                                    })
-                                                    .await;
+                                            action => {
+                                                if let Some(setting) = settings::group_change(action) {
+                                                    let _ = tx.send(WaEvent::ChatSettingChanged {
+                                                        chat_jid: Jid::new(gjid), setting,
+                                                        author: gu.participant_pn.as_ref().or(gu.participant.as_ref()).map(ToString::to_string),
+                                                        ts: gu.timestamp.as_secs(),
+                                                        event_id: format!("group-{}-{}", gu.notification_id.clone().unwrap_or_else(|| gu.timestamp.as_secs().to_string()), gu.action_index),
+                                                        local: false,
+                                                    }).await;
+                                                }
                                             }
-                                            GroupNotificationAction::NotAnnounce => {
-                                                let _ = tx
-                                                    .send(WaEvent::GroupMembershipChanged {
-                                                        jid: gjid,
-                                                        is_participant: true,
-                                                        is_announcement: Some(false),
-                                                    })
-                                                    .await;
-                                            }
-                                            _ => {}
                                         }
                                     }
                                     Event::MuteUpdate(u) => {
+                                        let canon = canonicalize_chat_jid(&client, &u.jid, &tx).await;
                                         let muted_until = if u.action.muted.unwrap_or(false) {
                                             u.action.mute_end_timestamp.unwrap_or(i64::MAX)
                                         } else {
@@ -2091,7 +2673,7 @@ pub fn spawn_whatsapp_worker(
                                         };
                                         let _ = tx
                                             .send(WaEvent::ChatActionSynced {
-                                                chat_jid: Jid::new(u.jid.to_string()),
+                                                chat_jid: Jid::new(canon),
                                                 pinned: None,
                                                 archived: None,
                                                 muted_until: Some(muted_until),
@@ -2102,22 +2684,29 @@ pub fn spawn_whatsapp_worker(
                                             .await;
                                     }
                                     Event::MarkChatAsReadUpdate(u) => {
+                                        let canon = canonicalize_chat_jid(&client, &u.jid, &tx).await;
                                         let _ = tx
                                             .send(WaEvent::ChatActionSynced {
-                                                chat_jid: Jid::new(u.jid.to_string()),
+                                                chat_jid: Jid::new(canon),
                                                 pinned: None,
                                                 archived: None,
                                                 muted_until: None,
-                                                mark_read: Some(u.action.read.unwrap_or(true)),
+                                                mark_read: u.action.read.and_then(|read| {
+                                                    let through = u.action.message_range.as_option()
+                                                        .and_then(|r| r.last_message_timestamp)
+                                                        .or_else(|| u.action_timestamp.map(|t| t.as_secs()));
+                                                    through.map(|ts| (read, ts))
+                                                }),
                                                 deleted: false,
                                                 cleared: false,
                                             })
                                             .await;
                                     }
                                     Event::DeleteChatUpdate(u) => {
+                                        let canon = canonicalize_chat_jid(&client, &u.jid, &tx).await;
                                         let _ = tx
                                             .send(WaEvent::ChatActionSynced {
-                                                chat_jid: Jid::new(u.jid.to_string()),
+                                                chat_jid: Jid::new(canon),
                                                 pinned: None,
                                                 archived: None,
                                                 muted_until: None,
@@ -2128,9 +2717,10 @@ pub fn spawn_whatsapp_worker(
                                             .await;
                                     }
                                     Event::ClearChatUpdate(u) => {
+                                        let canon = canonicalize_chat_jid(&client, &u.jid, &tx).await;
                                         let _ = tx
                                             .send(WaEvent::ChatActionSynced {
-                                                chat_jid: Jid::new(u.jid.to_string()),
+                                                chat_jid: Jid::new(canon),
                                                 pinned: None,
                                                 archived: None,
                                                 muted_until: None,
@@ -2192,17 +2782,32 @@ pub fn spawn_whatsapp_worker(
                                             .await;
                                     }
                                     Event::CallLogSync(c) => {
+                                        let snap = client.persistence_manager().get_device_snapshot();
+                                        let own_pn_u = snap.pn.as_ref().map(|j| j.user.to_string()).unwrap_or_default();
+                                        let own_lid_u = snap.lid.as_ref().map(|j| j.user.to_string()).unwrap_or_default();
+                                        let is_self_user = |u: &str| -> bool {
+                                            (!own_pn_u.is_empty() && u == own_pn_u)
+                                                || (!own_lid_u.is_empty() && u == own_lid_u)
+                                        };
                                         let raw_peer_jid = if c.from_me {
                                             c.record
                                                 .participants
                                                 .iter()
                                                 .filter_map(|p| p.user_jid.as_deref())
                                                 .find_map(|s| s.parse::<whatsapp_rust::prelude::Jid>().ok())
+                                                .filter(|j| !is_self_user(j.user.as_str()))
                                                 .or_else(|| {
                                                     c.record
                                                         .group_jid
                                                         .as_deref()
                                                         .and_then(|s| s.parse::<whatsapp_rust::prelude::Jid>().ok())
+                                                })
+                                                .or_else(|| {
+                                                    c.record
+                                                        .participants
+                                                        .iter()
+                                                        .filter_map(|p| p.user_jid.as_deref())
+                                                        .find_map(|s| s.parse::<whatsapp_rust::prelude::Jid>().ok())
                                                 })
                                                 .unwrap_or_else(|| c.call_creator_jid.clone())
                                         } else {
@@ -2217,7 +2822,17 @@ pub fn spawn_whatsapp_worker(
                                             .record
                                             .start_time
                                             .unwrap_or_else(|| c.timestamp.as_secs());
-                                        let missed = !c.from_me && duration == 0;
+                                        let result_enum = c.record.call_result;
+                                        let missed = !c.from_me
+                                            && (matches!(
+                                                result_enum,
+                                                Some(
+                                                    wa::call_log_record::CallResult::MISSED
+                                                        | wa::call_log_record::CallResult::UNAVAILABLE
+                                                        | wa::call_log_record::CallResult::CANCELLED
+                                                        | wa::call_log_record::CallResult::ABANDONED
+                                                )
+                                            ) || (result_enum.is_none() && duration == 0));
                                         let _ = tx
                                             .send(WaEvent::CallLogged(CallLogEntry {
                                                 call_id: c.call_id.clone(),
@@ -2230,6 +2845,8 @@ pub fn spawn_whatsapp_worker(
                                                 duration_secs: duration,
                                                 outcome: if missed {
                                                     "Unanswered".to_string()
+                                                } else if matches!(result_enum, Some(wa::call_log_record::CallResult::REJECTED)) {
+                                                    "Declined".to_string()
                                                 } else if duration == 0 && c.from_me {
                                                     "No answer".to_string()
                                                 } else {
@@ -2458,6 +3075,13 @@ pub fn spawn_whatsapp_worker(
                                             ))
                                             .await;
                                     }
+                                    Event::UnarchiveChatsSettingUpdate(u) => {
+                                        let _ = tx
+                                            .send(WaEvent::KeepChatsArchivedSynced(
+                                                !u.unarchive_chats,
+                                            ))
+                                            .await;
+                                    }
                                     Event::ScheduledMessagePosted(sp) => {
                                         let _ = tx
                                             .send(WaEvent::ScheduledCompleted {
@@ -2468,6 +3092,10 @@ pub fn spawn_whatsapp_worker(
                                     Event::MissedCall(c) => {
                                         let (peer, peer_name) =
                                             resolve_call_peer_jid(&client, &c.from, None, &tx).await;
+                                        let missed_ts = {
+                                            let t = c.timestamp.as_secs();
+                                            if t > 0 { t } else { now_unix_secs() }
+                                        };
                                         let _ = tx
                                             .send(WaEvent::CallLogged(CallLogEntry {
                                                 call_id: c.call_id.clone(),
@@ -2476,7 +3104,7 @@ pub fn spawn_whatsapp_worker(
                                                 is_video: false,
                                                 from_me: false,
                                                 missed: true,
-                                                ts: now_unix_secs(),
+                                                ts: missed_ts,
                                                 duration_secs: 0,
                                                 outcome: "Unanswered".to_string(),
                                             }))
@@ -2560,10 +3188,167 @@ pub fn spawn_whatsapp_worker(
                                             .await;
                                     }
                                     Event::FavoriteStickerUpdate(fs) => {
+                                        let Some(fh) = crate::sticker::normalize_hash(&fs.filehash) else { return };
+                                        let is_fav = fs.action.is_favorite.unwrap_or(true);
                                         let _ = tx
                                             .send(WaEvent::FavoriteStickerSynced {
-                                                filehash: fs.filehash.clone(),
-                                                is_favorite: fs.action.is_favorite.unwrap_or(true),
+                                                filehash: fh.clone(),
+                                                is_favorite: is_fav,
+                                            })
+                                            .await;
+                                        if is_fav {
+                                            let stickers_dir = media_dir_ev
+                                                .parent()
+                                                .unwrap_or(&media_dir_ev)
+                                                .join("stickers");
+                                            let dp = fs.action.direct_path.clone();
+                                            let url = fs.action.url.clone();
+                                            let mk = fs.action.media_key.clone().unwrap_or_default();
+                                            let enc_sha = fs.action.file_enc_sha256.clone().unwrap_or_default();
+                                            let flen = fs.action.file_length.unwrap_or(0);
+                                            let sha = decode_base64_bytes(&fh).unwrap_or_default();
+                                            if mk.len() == 32 && sha.len() == 32 && enc_sha.len() == 32 {
+                                                let client_dl = Arc::clone(&client);
+                                                let tx_dl = tx.clone();
+                                                tokio::spawn(async move {
+                                                    if let Some(local_path) = download_encrypted_sticker_to_dir(
+                                                        &client_dl,
+                                                        &stickers_dir,
+                                                        &fh,
+                                                        dp.as_deref(),
+                                                        url.as_deref(),
+                                                        &mk,
+                                                        &sha,
+                                                        &enc_sha,
+                                                        flen,
+                                                    )
+                                                    .await
+                                                    {
+                                                        let _ = tx_dl
+                                                            .send(WaEvent::SyncedStickerReady {
+                                                                filehash: fh,
+                                                                local_path,
+                                                                is_favorite: true,
+                                                            })
+                                                            .await;
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    }
+                                    Event::RemoveRecentStickerUpdate(rs) => {
+                                        let _ = tx
+                                            .send(WaEvent::RecentStickerRemovedSynced {
+                                                filehash: rs.filehash.clone(),
+                                            })
+                                            .await;
+                                    }
+                                    Event::DeleteMessageForMeUpdate(dm) => {
+                                        let _ = tx
+                                            .send(WaEvent::MessageDeletedForMeSynced {
+                                                chat_jid: Jid::new(dm.chat_jid.to_string()),
+                                                message_id: MessageId::new(dm.message_id.clone()),
+                                            })
+                                            .await;
+                                    }
+                                    Event::UserStatusMuteUpdate(sm) => {
+                                        let _ = tx
+                                            .send(WaEvent::UserStatusMutedSynced {
+                                                user_jid: sm.jid.to_string(),
+                                                muted: sm.muted,
+                                            })
+                                            .await;
+                                    }
+                                    Event::ContactRemoved(cr) => {
+                                        let _ = tx
+                                            .send(WaEvent::ContactRemovedSynced {
+                                                jid: cr.jid.to_string(),
+                                            })
+                                            .await;
+                                    }
+                                    Event::ContactNumberChanged(cn) => {
+                                        let _ = tx
+                                            .send(WaEvent::ContactNumberChangedSynced {
+                                                old_jid: cn.old_jid.to_string(),
+                                                new_jid: cn.new_jid.to_string(),
+                                            })
+                                            .await;
+                                    }
+                                    Event::PictureUpdate(pic) if pic.jid.is_group() => {
+                                        let _ = tx.send(WaEvent::ChatSettingChanged {
+                                            chat_jid: Jid::new(pic.jid.to_string()),
+                                            setting: ChatSetting::Picture { removed: pic.removed },
+                                            author: pic.author.as_ref().map(ToString::to_string),
+                                            ts: pic.timestamp.as_secs(),
+                                            event_id: match &pic.picture_id {
+                                                Some(id) if !pic.removed => format!("icon-{id}"),
+                                                _ => format!("picture-{}", pic.timestamp.as_secs()),
+                                            },
+                                            local: false,
+                                        }).await;
+                                    }
+                                    Event::NewsletterLiveUpdate(nl) => {
+                                        let updates: Vec<(u64, Vec<(String, u64)>)> = nl
+                                            .messages
+                                            .iter()
+                                            .map(|m| {
+                                                let rx = m
+                                                    .reactions
+                                                    .iter()
+                                                    .map(|r| (r.code.clone(), r.count))
+                                                    .collect();
+                                                (m.server_id, rx)
+                                            })
+                                            .collect();
+                                        let _ = tx
+                                            .send(WaEvent::ChannelLiveUpdateSynced {
+                                                channel_jid: nl.newsletter_jid.to_string(),
+                                                updates,
+                                            })
+                                            .await;
+                                    }
+                                    Event::BusinessStatusUpdate(bs) => {
+                                        let _ = tx
+                                            .send(WaEvent::BusinessStatusSynced {
+                                                jid: bs.jid.to_string(),
+                                                verified_name: bs.verified_name.clone(),
+                                            })
+                                            .await;
+                                    }
+                                    Event::TemporaryBan(tb) => {
+                                        let _ = tx
+                                            .send(WaEvent::AccountAlert {
+                                                kind: "TemporaryBan".to_string(),
+                                                detail: format!(
+                                                    "Temporary ban ({:?}, expires in {}s): {}",
+                                                    tb.code,
+                                                    tb.expire.as_secs(),
+                                                    tb.message.as_deref().unwrap_or("Check WhatsApp on your phone")
+                                                ),
+                                            })
+                                            .await;
+                                    }
+                                    Event::StreamReplaced(_) => {
+                                        let _ = tx
+                                            .send(WaEvent::AccountAlert {
+                                                kind: "StreamReplaced".to_string(),
+                                                detail: "Session stream replaced by another login instance.".to_string(),
+                                            })
+                                            .await;
+                                    }
+                                    Event::ClientOutdated(_) => {
+                                        let _ = tx
+                                            .send(WaEvent::AccountAlert {
+                                                kind: "ClientOutdated".to_string(),
+                                                detail: "WhatsApp Web protocol version outdated — update whatsapp-rust.".to_string(),
+                                            })
+                                            .await;
+                                    }
+                                    Event::ReachoutTimelockUpdate(rt) => {
+                                        let _ = tx
+                                            .send(WaEvent::AccountAlert {
+                                                kind: "ReachoutTimelock".to_string(),
+                                                detail: format!("Account reachout timelock state updated: {:?}", rt.state),
                                             })
                                             .await;
                                     }
@@ -2633,6 +3418,7 @@ pub fn spawn_whatsapp_worker(
                     )
                     .on_event_for(&[EventKind::HistorySync], move |event, client| {
                         let tx = ev_hist.clone();
+                        let history_slots = Arc::clone(&history_slots);
                         let media_dir = media_dir_hist.clone();
                         let proto_cache = Arc::clone(&media_cache_hist);
                         async move {
@@ -2640,6 +3426,7 @@ pub fn spawn_whatsapp_worker(
                                 return;
                             };
                             let Some(hs) = lazy.get() else {
+                                let _ = tx.send(WaEvent::Notice("Could not read history from your phone. Try syncing again.".into())).await;
                                 return;
                             };
                             let mut discovered: Vec<(String, String, String)> = Vec::new();
@@ -2680,6 +3467,9 @@ pub fn spawn_whatsapp_worker(
                             let mut batch = Vec::new();
                             let mut discovered_channels: Vec<ChannelItem> = Vec::new();
                             for conv in &hs.conversations {
+                                if conv.id.is_empty() || conv.id == "status@broadcast" {
+                                    continue;
+                                }
                                 if conv.id.ends_with("@newsletter") {
                                     let ch_name = conv
                                         .name
@@ -2688,6 +3478,29 @@ pub fn spawn_whatsapp_worker(
                                         .filter(|s| !s.trim().is_empty())
                                         .unwrap_or("WhatsApp Channel")
                                         .to_string();
+                                    let mut ch_last_ts = conv.conversation_timestamp.unwrap_or(0) as i64;
+                                    let mut ch_last_preview = String::new();
+                                    for hm in conv.messages.iter().take(12) {
+                                        if let Some(wm) = hm.message.as_option() {
+                                            let mts = wm
+                                                .message_timestamp
+                                                .or(wm.message_c2s_timestamp)
+                                                .unwrap_or(0) as i64;
+                                            if mts >= ch_last_ts {
+                                                if let Some(pm) = wm.message.as_option() {
+                                                    let mid_tmp = wm
+                                                        .key
+                                                        .as_option()
+                                                        .and_then(|k| k.id.as_deref())
+                                                        .unwrap_or("ch_prev");
+                                                    if let Some(ext) = extract_proto_message(pm, mid_tmp, &media_dir) {
+                                                        ch_last_ts = mts;
+                                                        ch_last_preview = ext.sidebar_preview();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     discovered_channels.push(ChannelItem {
                                         jid: conv.id.clone(),
                                         name: ch_name,
@@ -2697,10 +3510,12 @@ pub fn spawn_whatsapp_worker(
                                         verified: false,
                                         invite_code: None,
                                         is_admin: false,
+                                        last_preview: ch_last_preview,
+                                        last_ts: ch_last_ts,
+                                        unread_count: u64::from(conv.unread_count.unwrap_or(0)),
                                     });
                                     continue;
                                 }
-                                let chat_jid = Jid::new(conv.id.clone());
                                 let lid_u = conv
                                     .lid_jid
                                     .as_deref()
@@ -2711,6 +3526,13 @@ pub fn spawn_whatsapp_worker(
                                     .as_deref()
                                     .or_else(|| conv.id.ends_with("@s.whatsapp.net").then_some(conv.id.as_str()))
                                     .map(|s| s.split('@').next().unwrap_or(s).to_string());
+                                if pn_u.is_none() {
+                                    if let Some(ref lu) = lid_u {
+                                        if let Some(mapped) = lid_to_pn_map.get(lu) {
+                                            pn_u = Some(mapped.clone());
+                                        }
+                                    }
+                                }
                                 if pn_u.is_none() && conv.id.ends_with("@lid") {
                                     if let Ok(parsed) = conv.id.parse::<whatsapp_rust::prelude::Jid>() {
                                         if let Ok(Some(entry)) = client.get_lid_pn_entry(&parsed).await {
@@ -2718,6 +3540,22 @@ pub fn spawn_whatsapp_worker(
                                         }
                                     }
                                 }
+                                // Canonicalize `@lid` DM conversations to their `@s.whatsapp.net` PN JID
+                                // so self-chat / DM chats never appear duplicated as raw numeric LIDs.
+                                let canonical_conv_id = if conv.id.ends_with("@lid") {
+                                    if let Some(ref pu) = pn_u {
+                                        if !pu.is_empty() {
+                                            format!("{pu}@s.whatsapp.net")
+                                        } else {
+                                            conv.id.clone()
+                                        }
+                                    } else {
+                                        conv.id.clone()
+                                    }
+                                } else {
+                                    conv.id.clone()
+                                };
+                                let chat_jid = Jid::new(canonical_conv_id);
                                 let best_name = conv
                                     .name
                                     .as_deref()
@@ -2749,10 +3587,11 @@ pub fn spawn_whatsapp_worker(
                                 let pinned = conv.pinned.unwrap_or(0) > 0;
                                 let archived = conv.archived.unwrap_or(false);
                                 let muted_until = conv.mute_end_time.unwrap_or(0) as i64;
+                                let locked = conv.locked.unwrap_or(false);
+                                let ephemeral_secs = conv.ephemeral_expiration;
                                 let mut last_ts = conv.conversation_timestamp.unwrap_or(0) as i64;
                                 let mut last_preview = String::new();
                                 let mut synced_msgs = Vec::new();
-                                let mut hs_vo_downloads: Vec<(String, MediaKind, Option<String>, Option<String>, wa::Message)> = Vec::new();
                                 let mut hs_lid_participants: Vec<String> = Vec::new();
                                 let is_group_conv = conv.id.ends_with("@g.us");
                                 if is_group_conv && conv.read_only.unwrap_or(false) {
@@ -2760,12 +3599,25 @@ pub fn spawn_whatsapp_worker(
                                         .send(WaEvent::GroupMembershipChanged {
                                             jid: conv.id.clone(),
                                             is_participant: false,
-                                            is_announcement: None,
                                         })
                                         .await;
                                 }
 
-                                for hs_msg in conv.messages.iter().take(120) {
+                                for (index, hs_msg) in conv.messages.iter().enumerate() {
+                                    if synced_msgs.len() >= 96 {
+                                        batch.push(SyncedChat {
+                                            jid: chat_jid.clone(), name: display_name.clone(),
+                                            unread: 0, last_preview: last_preview.clone(), last_ts,
+                                            pinned, archived, muted_until, locked, ephemeral_secs: None,
+                                            messages: std::mem::take(&mut synced_msgs), partial: true,
+                                        });
+                                        if !deliver_history(&tx, &history_slots, &mut batch).await { return; }
+                                    }
+                                    if discovered.len() >= 256
+                                        && tx.send(WaEvent::ContactsDiscovered(std::mem::take(&mut discovered))).await.is_err()
+                                    {
+                                        return;
+                                    }
                                     let Some(web_msg) = hs_msg.message.as_option() else {
                                         continue;
                                     };
@@ -2773,7 +3625,7 @@ pub fn spawn_whatsapp_worker(
                                     let msg_id = key
                                         .and_then(|k| k.id.clone())
                                         .unwrap_or_else(|| {
-                                            format!("hs-{}-{}", conv.id, synced_msgs.len())
+                                            format!("hs-{}-{}-{index}", conv.id, web_msg.message_timestamp.unwrap_or(0))
                                         });
                                     let from_me = key.and_then(|k| k.from_me).unwrap_or(false);
                                     let Some(proto_msg) = web_msg.message.as_option() else {
@@ -2805,6 +3657,7 @@ pub fn spawn_whatsapp_worker(
                                                 };
                                                 synced_msgs.push(SyncedMessage {
                                                     id: MessageId::new(msg_id),
+                                                    reactions: Vec::new(),
                                                     chat_jid: chat_jid.clone(),
                                                     sender: if from_me {
                                                         "You".to_string()
@@ -2860,7 +3713,7 @@ pub fn spawn_whatsapp_worker(
                                             key.and_then(|k| k.participant.clone())
                                                 .filter(|s| !s.trim().is_empty())
                                         });
-                                    if let Some(ref mut vm) = extracted.rich.view_once_meta {
+                                    if let Some(vm) = extracted.rich.view_once_meta.as_mut().or(extracted.rich.download_meta.as_mut()) {
                                         vm.sender_jid = hs_sender_jid.clone();
                                         vm.from_me = from_me;
                                     }
@@ -2885,23 +3738,6 @@ pub fn spawn_whatsapp_worker(
                                             );
                                         }
                                     }
-                                    if extracted.rich.view_once && !extracted.rich.view_once_unavailable {
-                                        if let Some(att) = &extracted.media {
-                                            if att.file_size <= MAX_VIEW_ONCE_AUTO_DOWNLOAD_BYTES
-                                                && hs_vo_downloads.len() < 12
-                                            {
-                                                let mut vo_base = proto_msg.get_base_message().clone();
-                                                normalize_media_direct_path(&mut vo_base);
-                                                hs_vo_downloads.push((
-                                                    msg_id.clone(),
-                                                    att.kind,
-                                                    att.mime_type.clone(),
-                                                    att.file_name.clone(),
-                                                    vo_base,
-                                                ));
-                                            }
-                                        }
-                                    }
                                     let raw_participant = web_msg
                                         .participant
                                         .as_deref()
@@ -2917,7 +3753,7 @@ pub fn spawn_whatsapp_worker(
                                         .filter(|s| !s.is_empty() && *s != "-");
                                     if let Some(part_jid) = raw_participant {
                                         if part_jid.ends_with("@lid")
-                                            && hs_lid_participants.len() < 24
+                                            && hs_lid_participants.len() < 64
                                             && !hs_lid_participants.iter().any(|x| x == part_jid)
                                         {
                                             hs_lid_participants.push(part_jid.to_string());
@@ -2945,13 +3781,30 @@ pub fn spawn_whatsapp_worker(
                                     } else {
                                         display_name.clone()
                                     };
-                                    let ts = web_msg.message_timestamp.unwrap_or(0) as i64;
+                                    let ts = web_msg
+                                        .message_timestamp
+                                        .or(web_msg.message_c2s_timestamp)
+                                        .unwrap_or(0) as i64;
                                     if ts >= last_ts {
                                         last_ts = ts;
                                         last_preview = extracted.sidebar_preview();
                                     }
+                                    let mut reactions = Vec::new();
+                                    for reaction in &web_msg.reactions {
+                                        let Some(key) = reaction.key.as_option() else { continue; };
+                                        let actor = if key.from_me.unwrap_or(false) {
+                                            "You"
+                                        } else if is_group_conv {
+                                            let Some(sender) = key.participant.as_deref() else { continue; };
+                                            sender
+                                        } else {
+                                            chat_jid.as_str()
+                                        };
+                                        crate::types::MessageReaction::set(&mut reactions, actor, reaction.text.as_deref().unwrap_or(""));
+                                    }
                                     synced_msgs.push(SyncedMessage {
                                         id: MessageId::new(msg_id),
+                                        reactions,
                                         chat_jid: chat_jid.clone(),
                                         sender,
                                         direction: if from_me {
@@ -2979,46 +3832,25 @@ pub fn spawn_whatsapp_worker(
                                         }
                                     }
                                 }
-                                for (vo_mid, vo_kind, vo_mime, vo_name, vo_base) in hs_vo_downloads {
-                                    let client_vo = Arc::clone(&client);
-                                    let tx_vo = tx.clone();
-                                    let dir_vo = media_dir.clone();
-                                    let cjid_vo = chat_jid.clone();
-                                    tokio::spawn(async move {
-                                        let ext = media_cache::ext_from_mime_or_name(
-                                            vo_mime.as_deref(),
-                                            vo_name.as_deref(),
-                                        );
-                                        if let Ok(bytes) = download_base_media(&client_vo, &vo_base, vo_kind).await {
-                                            if let Ok((local_path, thumb_path, width, height)) =
-                                                media_cache::persist_media_bytes(&dir_vo, &vo_mid, vo_kind, &ext, &bytes)
-                                            {
-                                                let _ = tx_vo
-                                                    .send(WaEvent::MediaDownloaded {
-                                                        id: MessageId::new(vo_mid),
-                                                        chat_jid: cjid_vo,
-                                                        local_path,
-                                                        thumb_path,
-                                                        width,
-                                                        height,
-                                                    })
-                                                    .await;
-                                            }
-                                        }
-                                    });
-                                }
-
                                 batch.push(SyncedChat {
                                     jid: chat_jid,
                                     name: display_name,
-                                    unread,
+                                    unread: if conv.marked_as_unread.unwrap_or(false) { unread.max(1) } else { unread },
                                     last_preview,
                                     last_ts,
                                     pinned,
                                     archived,
                                     muted_until,
+                                    locked,
+                                    ephemeral_secs,
                                     messages: synced_msgs,
+                                    partial: false,
                                 });
+                                if (batch.len() >= 8 || batch.iter().map(|chat| chat.messages.len()).sum::<usize>() >= 96)
+                                    && !deliver_history(&tx, &history_slots, &mut batch).await
+                                {
+                                    return;
+                                }
                             }
                             if !discovered.is_empty() {
                                 let _ = tx.send(WaEvent::ContactsDiscovered(discovered)).await;
@@ -3027,28 +3859,205 @@ pub fn spawn_whatsapp_worker(
                                 let _ = tx.send(WaEvent::ChannelsLoaded(discovered_channels)).await;
                             }
                             if !batch.is_empty() {
-                                let _ = tx.send(WaEvent::HistoryBatch(batch)).await;
+                                let _ = deliver_history(&tx, &history_slots, &mut batch).await;
+                            }
+                            // Sync phone call history records from HistorySync.call_log_records
+                            let dev_snap = client.persistence_manager().get_device_snapshot();
+                            let own_pn_u = dev_snap.pn.as_ref().map(|j| j.user.to_string()).unwrap_or_default();
+                            let own_lid_u = dev_snap.lid.as_ref().map(|j| j.user.to_string()).unwrap_or_default();
+                            let is_self_user = |raw: &str| -> bool {
+                                let u = formatting::strip_jid_user(raw);
+                                if u.is_empty() {
+                                    return false;
+                                }
+                                (!own_pn_u.is_empty() && u == own_pn_u)
+                                    || (!own_lid_u.is_empty() && u == own_lid_u)
+                                    || lid_to_pn_map.get(u).is_some_and(|p| !own_pn_u.is_empty() && p == &own_pn_u)
+                            };
+                            for rec in hs.call_log_records.iter().take(60) {
+                                let creator = rec.call_creator_jid.as_deref().unwrap_or("");
+                                // Authoritative direction: compare call_creator_jid against own PN/LID
+                                // (per whatsapp-rust CallLogSync: `is_incoming` is inverted by WA Web!).
+                                let from_me = if !creator.is_empty() {
+                                    is_self_user(creator)
+                                } else {
+                                    !rec.is_incoming.unwrap_or(true)
+                                };
+                                let raw_peer = if let Some(gj) = rec.group_jid.as_deref().filter(|s| !s.is_empty()) {
+                                    gj.to_string()
+                                } else if from_me {
+                                    rec.participants
+                                        .iter()
+                                        .filter_map(|p| p.user_jid.as_deref())
+                                        .find(|u| !u.is_empty() && !is_self_user(u))
+                                        .or_else(|| rec.participants.iter().filter_map(|p| p.user_jid.as_deref()).find(|u| !u.is_empty()))
+                                        .unwrap_or(creator)
+                                        .to_string()
+                                } else if !creator.is_empty() && !is_self_user(creator) {
+                                    creator.to_string()
+                                } else {
+                                    rec.participants
+                                        .iter()
+                                        .filter_map(|p| p.user_jid.as_deref())
+                                        .find(|u| !u.is_empty() && !is_self_user(u))
+                                        .unwrap_or(creator)
+                                        .to_string()
+                                };
+                                if raw_peer.is_empty() {
+                                    continue;
+                                }
+                                let raw_peer_user = formatting::strip_jid_user(&raw_peer).to_string();
+                                let (peer_jid, peer_name) = if let Some(mapped_pn) = lid_to_pn_map.get(&raw_peer_user) {
+                                    let pn_j = format!("{mapped_pn}@s.whatsapp.net");
+                                    let disp = formatting::format_jid_human(&pn_j);
+                                    (pn_j, disp)
+                                } else if let Ok(parsed_peer) = raw_peer.parse::<whatsapp_rust::prelude::Jid>() {
+                                    resolve_call_peer_jid(&client, &parsed_peer, None, &tx).await
+                                } else {
+                                    (raw_peer.clone(), formatting::format_jid_human(&raw_peer))
+                                };
+                                let cid = rec
+                                    .call_id
+                                    .clone()
+                                    .unwrap_or_else(|| format!("hs_call_{}", rec.start_time.unwrap_or(0)));
+                                let dur = rec.duration.unwrap_or(0).max(0) as u64;
+                                let result_enum = rec.call_result;
+                                let missed = !from_me
+                                    && (matches!(
+                                        result_enum,
+                                        Some(
+                                            wa::call_log_record::CallResult::MISSED
+                                                | wa::call_log_record::CallResult::UNAVAILABLE
+                                                | wa::call_log_record::CallResult::CANCELLED
+                                                | wa::call_log_record::CallResult::ABANDONED
+                                        )
+                                    ) || (result_enum.is_none() && dur == 0));
+                                let outcome = if missed {
+                                    "Unanswered".into()
+                                } else if matches!(result_enum, Some(wa::call_log_record::CallResult::REJECTED)) {
+                                    "Declined".into()
+                                } else if dur == 0 && from_me {
+                                    "No answer".into()
+                                } else {
+                                    "Completed".into()
+                                };
+                                let _ = tx
+                                    .send(WaEvent::CallLogged(CallLogEntry {
+                                        call_id: cid,
+                                        peer_name,
+                                        peer_jid,
+                                        is_video: rec.is_video.unwrap_or(false),
+                                        from_me,
+                                        missed,
+                                        ts: rec.start_time.unwrap_or_else(now_unix_secs),
+                                        duration_secs: dur,
+                                        outcome,
+                                    }))
+                                    .await;
+                            }
+                            // Auto-download Recent & Favorite Stickers synced from the user's phone!
+                            if !hs.recent_stickers.is_empty() || !hs.favorite_stickers.is_empty() {
+                                let stickers_dir = media_dir
+                                    .parent()
+                                    .unwrap_or(&media_dir)
+                                    .join("stickers");
+                                let mut sticker_jobs: Vec<(String, Option<String>, Option<String>, Vec<u8>, Vec<u8>, Vec<u8>, u64, bool)> = Vec::new();
+                                for (list, is_fav) in [
+                                    (&hs.favorite_stickers, true),
+                                    (&hs.recent_stickers, false),
+                                ] {
+                                    for st in list.iter() {
+                                        let mk = st.media_key.clone().unwrap_or_default();
+                                        let sha = st.file_sha256.clone().unwrap_or_default();
+                                        let enc_sha = st.file_enc_sha256.clone().unwrap_or_default();
+                                        if mk.len() != 32 || sha.len() != 32 || enc_sha.len() != 32 {
+                                            continue;
+                                        }
+                                        let Ok(digest) = <&[u8; 32]>::try_from(sha.as_slice()) else { continue };
+                                        let fh = crate::sticker::encode_hash(digest);
+                                        sticker_jobs.push((
+                                            fh,
+                                            st.direct_path.clone(),
+                                            st.url.clone(),
+                                            mk,
+                                            sha,
+                                            enc_sha,
+                                            st.file_length.unwrap_or(0),
+                                            is_fav,
+                                        ));
+                                    }
+                                }
+                                if !sticker_jobs.is_empty() {
+                                    let client_st = Arc::clone(&client);
+                                    let tx_st = tx.clone();
+                                    tokio::spawn(async move {
+                                        for (fh, dp, url, mk, sha, enc_sha, flen, is_fav) in sticker_jobs {
+                                            if let Some(local_path) = download_encrypted_sticker_to_dir(
+                                                &client_st,
+                                                &stickers_dir,
+                                                &fh,
+                                                dp.as_deref(),
+                                                url.as_deref(),
+                                                &mk,
+                                                &sha,
+                                                &enc_sha,
+                                                flen,
+                                            )
+                                            .await
+                                            {
+                                                let _ = tx_st
+                                                    .send(WaEvent::SyncedStickerReady {
+                                                        filehash: fh,
+                                                        local_path,
+                                                        is_favorite: is_fav,
+                                                    })
+                                                    .await;
+                                            }
+                                        }
+                                    });
+                                }
                             }
                             // Hydrate all active 24h contact statuses from HistorySync.status_v3_messages.
                             if !hs.status_v3_messages.is_empty() {
                                 let cutoff_24h = now_unix_secs().saturating_sub(24 * 3600);
-                                let mut status_pic_jids: Vec<String> = Vec::new();
-                                for sm in hs.status_v3_messages.iter().take(80) {
+                                for sm in &hs.status_v3_messages {
                                     let ts = sm.message_timestamp.unwrap_or(0) as i64;
-                                    if ts > 0 && ts < cutoff_24h {
+                                    if ts <= cutoff_24h {
                                         continue;
                                     }
                                     let Some(proto_msg) = sm.message.as_option() else {
                                         continue;
                                     };
                                     let key = sm.key.as_option();
-                                    let msg_id = key
+                                    let Some(msg_id) = key
                                         .and_then(|k| k.id.clone())
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or_else(|| format!("st_{ts}"));
+                                        .filter(|s| !s.is_empty()) else { continue };
                                     let Some(extracted) = extract_proto_message(proto_msg, &msg_id, &media_dir) else {
                                         continue;
                                     };
+                                    // Cache raw media proto for Status items so image/video/audio statuses can be
+                                    // downloaded at full resolution (never stuck on blurred JPEG thumbnails).
+                                    if extracted.media.is_some() {
+                                        if let Ok(mut guard) = proto_cache.write() {
+                                            if guard.len() >= MAX_DOWNLOAD_CACHE_ENTRIES
+                                                && let Some(old) = guard.keys().next().cloned() {
+                                                guard.remove(&old);
+                                            }
+                                            let mut clean_base = strip_thumbnails_for_cache(proto_msg.get_base_message().clone());
+                                            normalize_media_direct_path(&mut clean_base);
+                                            guard.insert(
+                                                msg_id.clone(),
+                                                CachedMediaEntry {
+                                                    base: clean_base,
+                                                    sender_jid: sm
+                                                        .participant
+                                                        .clone()
+                                                        .or_else(|| key.and_then(|k| k.participant.clone())),
+                                                    from_me: key.and_then(|k| k.from_me).unwrap_or(false),
+                                                },
+                                            );
+                                        }
+                                    }
                                     let raw_sender = sm
                                         .participant
                                         .as_deref()
@@ -3061,7 +4070,7 @@ pub fn spawn_whatsapp_worker(
                                             key.and_then(|k| k.remote_jid.as_deref())
                                                 .filter(|s| *s != "status@broadcast" && !s.trim().is_empty())
                                         })
-                                        .unwrap_or("");
+                                        .unwrap_or_else(|| if key.and_then(|k| k.from_me).unwrap_or(false) { "You" } else { "" });
                                     if raw_sender.is_empty() {
                                         continue;
                                     }
@@ -3091,17 +4100,18 @@ pub fn spawn_whatsapp_worker(
                                         .push_name
                                         .as_deref()
                                         .map(str::trim)
-                                        .filter(|s| !s.is_empty() && *s != "-")
+                                        .filter(|s| {
+                                            !s.is_empty()
+                                                && *s != "-"
+                                                && !formatting::is_redacted_phone_mask(s)
+                                        })
                                         .map(ToString::to_string)
-                                        .unwrap_or_else(|| resolved_jid.clone());
+                                        .unwrap_or_else(|| formatting::format_jid_human(&resolved_jid));
                                     let bg_argb = proto_msg
                                         .get_base_message()
                                         .extended_text_message
                                         .as_option()
                                         .and_then(|e| e.background_argb);
-                                    if !status_pic_jids.iter().any(|x| x == &resolved_jid) {
-                                        status_pic_jids.push(resolved_jid.clone());
-                                    }
                                     let _ = tx
                                         .send(WaEvent::StatusUpdateReceived(StatusUpdateItem {
                                             id: msg_id,
@@ -3114,41 +4124,6 @@ pub fn spawn_whatsapp_worker(
                                         }))
                                         .await;
                                 }
-                                if !status_pic_jids.is_empty() {
-                                    let client_st = Arc::clone(&client);
-                                    let tx_st = tx.clone();
-                                    tokio::spawn(async move {
-                                        for sjid in status_pic_jids.into_iter().take(32) {
-                                            if let Ok(parsed) = sjid.parse::<whatsapp_rust::prelude::Jid>() {
-                                                if let Ok(lookup) = client_st
-                                                    .pictures()
-                                                    .lookup(ProfilePictureRequest::new(
-                                                        ProfilePictureTarget::Contact(&parsed),
-                                                        ProfilePictureType::Preview,
-                                                    ))
-                                                    .await
-                                                {
-                                                    if let Some(pic) = lookup.into_found() {
-                                                        if let Ok(resp) = client_st
-                                                            .http_client()
-                                                            .execute(HttpRequest::get(pic.url))
-                                                            .await
-                                                        {
-                                                            if resp.status_code == 200 && !resp.body.is_empty() {
-                                                                let _ = tx_st
-                                                                    .send(WaEvent::AvatarLoaded {
-                                                                        jid: sjid,
-                                                                        bytes: resp.body,
-                                                                    })
-                                                                    .await;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    });
-                                }
                             }
                         }
                     })
@@ -3156,11 +4131,13 @@ pub fn spawn_whatsapp_worker(
                         let tx = ev_msg.clone();
                         let media_dir = media_dir_msg.clone();
                         let auto_dl = Arc::clone(&auto_dl_msg);
+                        let downloads=Arc::clone(&live_downloads);
+                        let slots=Arc::clone(&download_slots);
                         let proto_cache = Arc::clone(&media_cache_msg);
                         let poll_cache = Arc::clone(&poll_cache_msg);
                         async move {
                             let msg_id_str = ctx.info.id.to_string();
-                            let chat_jid_str = ctx.info.source.chat.to_string();
+                            let mut chat_jid_str = ctx.info.source.chat.to_string();
                             let sender_str = ctx.info.source.sender.to_string();
                             let base = ctx.message.get_base_message();
 
@@ -3172,6 +4149,9 @@ pub fn spawn_whatsapp_worker(
                                     aliases.push((ctx.info.source.sender.user.to_string(), alt.user.to_string(), push_name.clone()));
                                     if !push_name.is_empty() {
                                         aliases.push((alt.user.to_string(), alt.user.to_string(), push_name.clone()));
+                                    }
+                                    if !ctx.info.source.is_group && ctx.info.source.chat.is_lid() && ctx.info.source.chat.user == ctx.info.source.sender.user {
+                                        chat_jid_str = format!("{}@s.whatsapp.net", alt.user);
                                     }
                                 }
                             } else if !push_name.is_empty() && !ctx.info.source.is_from_me {
@@ -3185,11 +4165,18 @@ pub fn spawn_whatsapp_worker(
                             if let Some(ralt) = &ctx.info.source.recipient_alt {
                                 if ralt.is_pn() && ctx.info.source.chat.is_lid() {
                                     aliases.push((ctx.info.source.chat.user.to_string(), ralt.user.to_string(), String::new()));
+                                    if !ctx.info.source.is_group {
+                                        chat_jid_str = format!("{}@s.whatsapp.net", ralt.user);
+                                    }
                                 }
                             }
                             if ctx.info.source.chat.is_lid() {
                                 if let Ok(Some(entry)) = ctx.client.get_lid_pn_entry(&ctx.info.source.chat).await {
-                                    aliases.push((entry.lid.to_string(), entry.phone_number.to_string(), String::new()));
+                                    let pn_str = entry.phone_number.to_string();
+                                    if !ctx.info.source.is_group && !pn_str.is_empty() {
+                                        chat_jid_str = format!("{pn_str}@s.whatsapp.net");
+                                    }
+                                    aliases.push((entry.lid.to_string(), pn_str, String::new()));
                                 }
                             }
                             if ctx.info.source.sender.is_lid() {
@@ -3206,8 +4193,30 @@ pub fn spawn_whatsapp_worker(
                                 if let Some(target_id) =
                                     rxn.key.as_option().and_then(|k| k.id.clone())
                                 {
+                                    if chat_jid_str == "status@broadcast"
+                                        || rxn.key.as_option().and_then(|key| key.remote_jid.as_deref()) == Some("status@broadcast")
+                                    {
+                                        let text = rxn.text.as_deref().unwrap_or_default();
+                                        if !matches!(text, "" | "\u{2764}" | "\u{2764}\u{fe0f}") {
+                                            return;
+                                        }
+                                        let liked = !text.is_empty();
+                                        let event = if ctx.info.source.is_from_me {
+                                            WaEvent::StatusLiked { id: target_id, liked }
+                                        } else {
+                                            WaEvent::StatusViewerLike {
+                                                id: target_id,
+                                                viewer: sender_str,
+                                                ts: ctx.info.timestamp.as_secs(),
+                                                liked,
+                                            }
+                                        };
+                                        let _ = tx.send(event).await;
+                                        return;
+                                    }
                                     let _ = tx
                                         .send(WaEvent::ReactionReceived {
+                                            incoming: !ctx.info.source.is_from_me,
                                             chat_jid: Jid::new(chat_jid_str),
                                             target_id: MessageId::new(target_id),
                                             sender_jid: sender_str,
@@ -3273,7 +4282,10 @@ pub fn spawn_whatsapp_worker(
                                                             poll_msg_id: MessageId::new(poll_id),
                                                             voter_jid: voter_label,
                                                             selected_options: selected,
-                                                            ts: now_unix_secs(),
+                                                            ts: {
+                                                                let t = ctx.info.timestamp.as_secs();
+                                                                if t > 0 { t } else { now_unix_secs() }
+                                                            },
                                                         })
                                                         .await;
                                                 }
@@ -3284,8 +4296,21 @@ pub fn spawn_whatsapp_worker(
                                 return;
                             }
 
-                            // Protocol message (Revoke / Edit)
+                            // A contact's default disappearing mode is not this chat's timer.
+                            // Direct chats use EPHEMERAL_SETTING; groups use GroupUpdate.
                             if let Some(proto) = base.protocol_message.as_option() {
+                                if proto.r#type == Some(wa::message::protocol_message::Type::EphemeralSetting)
+                                    && !ctx.info.source.chat.is_group()
+                                    && let Some(secs) = proto.ephemeral_expiration
+                                {
+                                    let _ = tx.send(WaEvent::ChatSettingChanged {
+                                        chat_jid: Jid::new(chat_jid_str), setting: ChatSetting::Timer(secs),
+                                        author: Some(if ctx.info.source.is_from_me { "You".into() } else { sender_str }),
+                                        ts: proto.ephemeral_setting_timestamp.unwrap_or_else(|| ctx.info.timestamp.as_secs()),
+                                        event_id: msg_id_str, local: false,
+                                    }).await;
+                                    return;
+                                }
                                 if let Some(target_id) =
                                     proto.key.as_option().and_then(|k| k.id.clone())
                                 {
@@ -3343,37 +4368,34 @@ pub fn spawn_whatsapp_worker(
                                     gi.admin_jid = sender_str.clone();
                                 }
                             }
-                            let ts = now_unix_secs();
+                            // Use the authoritative WhatsApp stanza timestamp (prevents offline/queued
+                            // messages and statuses from all being stamped with the reconnect wall-clock minute!).
+                            let ts = {
+                                let stanza_ts = ctx.info.timestamp.as_secs();
+                                if stanza_ts > 0 {
+                                    stanza_ts
+                                } else {
+                                    now_unix_secs()
+                                }
+                            };
 
                             // Status broadcast updates
                             if chat_jid_str == "status@broadcast" {
-                                let mut status_media = extracted.media.clone();
-                                if let Some(ref mut att) = status_media {
-                                    if matches!(att.kind, MediaKind::Image | MediaKind::Video) {
-                                        let base_owned = ctx.message.get_base_message().clone();
-                                        let ext = media_cache::ext_from_mime_or_name(
-                                            att.mime_type.as_deref(),
-                                            att.file_name.as_deref(),
-                                        );
-                                        if let Ok(bytes) =
-                                            download_base_media(&ctx.client, &base_owned, att.kind).await
-                                        {
-                                            if let Ok((lp, tp, w, h)) = media_cache::persist_media_bytes(
-                                                &media_dir,
-                                                &msg_id_str,
-                                                att.kind,
-                                                &ext,
-                                                &bytes,
-                                            ) {
-                                                att.local_path = Some(lp);
-                                                if tp.is_some() {
-                                                    att.thumb_path = tp;
-                                                }
-                                                att.width = w;
-                                                att.height = h;
-                                            }
-                                        }
+                                if ts <= now_unix_secs() - 86_400 { return; }
+                                let status_media = extracted.media;
+                                // Use the same bounded, on-demand download path as history sync.
+                                if status_media.is_some() && let Ok(mut guard) = proto_cache.write() {
+                                    if guard.len() >= MAX_DOWNLOAD_CACHE_ENTRIES
+                                        && let Some(old) = guard.keys().next().cloned() {
+                                        guard.remove(&old);
                                     }
+                                    let mut base = strip_thumbnails_for_cache(ctx.message.get_base_message().clone());
+                                    normalize_media_direct_path(&mut base);
+                                    guard.insert(msg_id_str.clone(), CachedMediaEntry {
+                                        base,
+                                        sender_jid: Some(sender_str.clone()),
+                                        from_me: ctx.info.source.is_from_me,
+                                    });
                                 }
                                 let background_argb = ctx
                                     .message
@@ -3416,35 +4438,6 @@ pub fn spawn_whatsapp_worker(
                                         background_argb,
                                     }))
                                     .await;
-                                if let Ok(parsed_av) = resolved_status_jid.parse::<whatsapp_rust::prelude::Jid>() {
-                                    if let Ok(lookup) = ctx
-                                        .client
-                                        .pictures()
-                                        .lookup(ProfilePictureRequest::new(
-                                            ProfilePictureTarget::Contact(&parsed_av),
-                                            ProfilePictureType::Preview,
-                                        ))
-                                        .await
-                                    {
-                                        if let Some(pic) = lookup.into_found() {
-                                            if let Ok(resp) = ctx
-                                                .client
-                                                .http_client()
-                                                .execute(HttpRequest::get(pic.url))
-                                                .await
-                                            {
-                                                if resp.status_code == 200 && !resp.body.is_empty() {
-                                                    let _ = tx
-                                                        .send(WaEvent::AvatarLoaded {
-                                                            jid: resolved_status_jid,
-                                                            bytes: resp.body,
-                                                        })
-                                                        .await;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
                                 return;
                             }
 
@@ -3468,6 +4461,9 @@ pub fn spawn_whatsapp_worker(
                                     .send(WaEvent::ChannelPostReceived {
                                         channel_jid: chat_jid_str,
                                         post: ChannelPost {
+                                            poll_options: extracted.rich.poll.as_ref().map(|p|
+                                                p.options.iter().map(|o| o.name.clone()).collect()
+                                            ).unwrap_or_default(),
                                             server_id,
                                             message_id: msg_id_str,
                                             body: extracted.body,
@@ -3492,7 +4488,7 @@ pub fn spawn_whatsapp_worker(
                                     cb.peer_jid = chat_jid_str.clone();
                                 }
                             }
-                            if let Some(ref mut vm) = extracted.rich.view_once_meta {
+                            if let Some(vm) = extracted.rich.view_once_meta.as_mut().or(extracted.rich.download_meta.as_mut()) {
                                 vm.sender_jid = Some(sender_str.clone());
                                 vm.from_me = msg_from_me;
                             }
@@ -3531,8 +4527,7 @@ pub fn spawn_whatsapp_worker(
                                 let _ = tx.send(WaEvent::ContactsDiscovered(mention_aliases)).await;
                             }
                             let chat_jid = Jid::new(chat_jid_str);
-                            let _ = tx
-                                .send(WaEvent::MessageReceived {
+                            let received=WaEvent::MessageReceived {
                                     id: MessageId::new(msg_id_str.clone()),
                                     chat_jid: chat_jid.clone(),
                                     sender: sender_str.clone(),
@@ -3543,11 +4538,10 @@ pub fn spawn_whatsapp_worker(
                                     reply_to: extracted.reply_to,
                                     forwarded: extracted.forwarded,
                                     rich: extracted.rich,
-                                })
-                                .await;
+                                };
 
-                            // Respect user's exact per-media Auto-Download policy.
-                            if let Some(att) = extracted.media {
+                            // Publish metadata and claim any automatic download before notifying GPUI.
+                            if extracted.media.is_some() {
                                 if let Ok(mut guard) = proto_cache.write() {
                                     if guard.len() >= MAX_DOWNLOAD_CACHE_ENTRIES {
                                         if let Some(first_k) = guard.keys().next().cloned() {
@@ -3567,43 +4561,32 @@ pub fn spawn_whatsapp_worker(
                                         },
                                     );
                                 }
-                                let policy = auto_dl
-                                    .read()
-                                    .map(|g| *g)
-                                    .unwrap_or_default();
-                                let size_cap = if is_vo_msg {
-                                    MAX_VIEW_ONCE_AUTO_DOWNLOAD_BYTES
-                                } else {
-                                    MAX_AUTO_DOWNLOAD_BYTES
-                                };
-                                if (is_vo_msg || policy.allows(att.kind))
-                                    && att.file_size <= size_cap
-                                {
+                            }
+                            let auto=extracted.media.filter(|att| !is_vo_msg
+                                && att.file_size<=MAX_AUTO_DOWNLOAD_BYTES
+                                && auto_dl.read().is_ok_and(|policy|policy.allows(att.kind)))
+                                .and_then(|att|downloads.begin(&chat_jid,&msg_id_str).map(|lease|(att,lease)));
+                            if tx.send(received).await.is_err(){return;}
+                            if let Some((att,lease))=auto {
                                     let mut base_owned = ctx.message.get_base_message().clone();
                                     normalize_media_direct_path(&mut base_owned);
                                     let client_bg = Arc::clone(&ctx.client);
                                     let tx_bg = tx.clone();
                                     let dir_bg = media_dir.clone();
                                     tokio::spawn(async move {
+                                        let _lease=lease;
+                                    let failure = WaEvent::MediaFailed { chat_jid: chat_jid.clone(), id: MessageId::new(msg_id_str.clone()) };
+                                    let attempt = async {
+                                        let Ok(_permit)=slots.acquire_owned().await else{return false;};
                                         let ext = media_cache::ext_from_mime_or_name(
                                             att.mime_type.as_deref(),
                                             att.file_name.as_deref(),
                                         );
-                                        let downloaded = download_base_media(
-                                            &client_bg,
-                                            &base_owned,
-                                            att.kind,
-                                        )
+                                        let downloaded = download_base_media(&client_bg, &base_owned, att.kind, &dir_bg)
                                         .await;
                                         if let Ok(bytes) = downloaded {
                                             if let Ok((local_path, thumb_path, width, height)) =
-                                                media_cache::persist_media_bytes(
-                                                    &dir_bg,
-                                                    &msg_id_str,
-                                                    att.kind,
-                                                    &ext,
-                                                    &bytes,
-                                                )
+                                                save_media_download(dir_bg, msg_id_str.clone(), att.kind, ext, bytes).await
                                             {
                                                 let _ = tx_bg
                                                     .send(WaEvent::MediaDownloaded {
@@ -3615,10 +4598,15 @@ pub fn spawn_whatsapp_worker(
                                                         height,
                                                     })
                                                     .await;
+                                                    return true;
+                                                }
                                             }
+                                            false
+                                        };
+                                        if !tokio::time::timeout(Duration::from_secs(75), attempt).await.unwrap_or(false) {
+                                            let _ = tx_bg.send(failure).await;
                                         }
                                     });
-                                }
                             }
                         }
                     })
@@ -3636,6 +4624,8 @@ pub fn spawn_whatsapp_worker(
 
                 let client = bot.client();
                 let mut bot_handle = bot.spawn();
+                let avatar_slots = Arc::new(tokio::sync::Semaphore::new(2));
+                let mut channel_task:Option<tokio::task::JoinHandle<()>>=None;
                 let mut should_wipe_session = false;
 
                 loop {
@@ -3744,7 +4734,6 @@ pub fn spawn_whatsapp_worker(
                                                         .send(WaEvent::GroupMembershipChanged {
                                                             jid: chat_jid.as_str().to_string(),
                                                             is_participant: false,
-                                                            is_announcement: None,
                                                         })
                                                         .await;
                                                 }
@@ -3829,16 +4818,23 @@ pub fn spawn_whatsapp_worker(
                                     }
                                 }
                                 WaCommand::SendReaction { chat_jid, message_id, from_me, participant, emoji } => {
-                                    if let Ok(target) = chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>() {
+                                    let result = if let Ok(target) = chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>() {
                                         let mut key = wa::MessageKey::default();
                                         key.remote_jid = Some(chat_jid.as_str().to_string());
                                         key.from_me = Some(from_me);
                                         key.id = Some(message_id.as_str().to_string());
                                         key.participant = participant;
-                                        if let Err(e) = client.send_reaction_raw(target, key, &emoji).await {
-                                            let _ = event_tx.send(WaEvent::Notice(format!("Reaction failed: {e}"))).await;
-                                        }
-                                    }
+                                        client.send_reaction_raw(target, key, &emoji).await.map_err(|e| e.to_string())
+                                    } else {
+                                        Err("Invalid chat address".to_string())
+                                    };
+                                    let event = match result {
+                                        Ok(_) => WaEvent::ReactionReceived {
+                                            incoming: false, chat_jid, target_id: message_id, sender_jid: "You".into(), emoji,
+                                        },
+                                        Err(reason) => WaEvent::ReactionFailed { chat_jid, target_id: message_id, reason },
+                                    };
+                                    let _ = event_tx.send(event).await;
                                 }
                                 WaCommand::PinMessage { chat_jid, message_id, from_me, unpin, duration } => {
                                     if let Ok(target) = chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>() {
@@ -3850,6 +4846,7 @@ pub fn spawn_whatsapp_worker(
                                             PinDurationChoice::Hours24 => PinDuration::Hours24,
                                             PinDurationChoice::Days7 => PinDuration::Days7,
                                             PinDurationChoice::Days30 => PinDuration::Days30,
+                                            PinDurationChoice::Always => PinDuration::Always,
                                         };
                                         let res = if unpin {
                                             client.unpin_message_raw(target, key).await
@@ -4083,25 +5080,22 @@ pub fn spawn_whatsapp_worker(
                                         }
                                     }
                                 }
-                                WaCommand::SendImage { local_id, chat_jid, path, caption, mime_type, jpeg_thumbnail, view_once, ephemeral_secs } => {
-                                    if let (Ok(target), Ok(bytes)) = (
-                                        chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>(),
-                                        std::fs::read(&path),
-                                    ) {
-                                        match client.upload(bytes, MediaType::Image, UploadOptions::default()).await {
-                                            Ok(uploaded) => {
-                                                let mut opts = ImageOptions::default();
-                                                if let Some(mime) = mime_type { opts = opts.with_mimetype(mime); }
-                                                if let Some(cap) = caption.filter(|s| !s.trim().is_empty()) { opts = opts.with_caption(cap); }
-                                                if !view_once {
-                                                    if let Some(thumb) = jpeg_thumbnail { opts = opts.with_jpeg_thumbnail(thumb); }
-                                                }
-                                                let mut proto = image_message(uploaded, opts);
+                                WaCommand::SendImage { local_id, chat_jid, path, caption, mime_type, jpeg_thumbnail, view_once, ephemeral_secs, hd_quality } => {
+                                    if let Ok(target) = chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>() {
+                                        match upload_photo(&client, &path, hd_quality, mime_type, caption, jpeg_thumbnail, view_once).await {
+                                            Ok(mut proto) => {
                                                 if view_once {
                                                     proto = wrap_view_once_proto(proto, false);
                                                 }
+                                                let sent_proto = proto.clone();
                                                 match send_with_ephemeral(&client, target, proto, ephemeral_secs).await {
                                                     Ok(res) => {
+                                                        if !view_once && let Some(event) = acknowledged_attachment(
+                                                            &sent_proto, res.message_id.as_str(), &chat_jid, &media_dir, &path,
+                                                        ) {
+                                                            path.retain();
+                                                            let _ = event_tx.send(event).await;
+                                                        }
                                                         let _ = event_tx.send(WaEvent::MessageSentId {
                                                             local_id,
                                                             server_id: MessageId::new(res.message_id.as_str()),
@@ -4120,11 +5114,8 @@ pub fn spawn_whatsapp_worker(
                                     }
                                 }
                                 WaCommand::SendVideo { local_id, chat_jid, path, caption, mime_type, view_once, ptv, ephemeral_secs } => {
-                                    if let (Ok(target), Ok(bytes)) = (
-                                        chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>(),
-                                        std::fs::read(&path),
-                                    ) {
-                                        match client.upload(bytes, MediaType::Video, UploadOptions::default()).await {
+                                    if let Ok(target) = chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>() {
+                                        match upload_file(&client, &path, MediaType::Video).await {
                                             Ok(uploaded) => {
                                                 let mut opts = VideoOptions::default();
                                                 if let Some(mime) = mime_type { opts = opts.with_mimetype(mime); }
@@ -4158,22 +5149,24 @@ pub fn spawn_whatsapp_worker(
                                     }
                                 }
                                 WaCommand::SendDocument { local_id, chat_jid, path, file_name, mime_type, caption, view_once, ephemeral_secs } => {
-                                    if let (Ok(target), Ok(bytes)) = (
-                                        chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>(),
-                                        std::fs::read(&path),
-                                    ) {
-                                        match client.upload(bytes, MediaType::Document, UploadOptions::default()).await {
+                                    if let Ok(target) = chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>() {
+                                        match upload_file(&client, &path, MediaType::Document).await {
                                             Ok(uploaded) => {
                                                 let mut opts = DocumentOptions::default()
                                                     .with_file_name(file_name.clone())
                                                     .with_title(file_name);
                                                 if let Some(mime) = mime_type { opts = opts.with_mimetype(mime); }
                                                 if let Some(cap) = caption.filter(|s| !s.trim().is_empty()) { opts = opts.with_caption(cap); }
-                                                // WhatsApp protocol only supports View Once for image, video, and voice/audio.
-                                                let _ = view_once;
                                                 let proto = document_message(uploaded, opts);
+                                                let sent_proto = proto.clone();
                                                 match send_with_ephemeral(&client, target, proto, ephemeral_secs).await {
                                                     Ok(res) => {
+                                                        if !view_once && let Some(event) = acknowledged_attachment(
+                                                            &sent_proto, res.message_id.as_str(), &chat_jid, &media_dir, &path,
+                                                        ) {
+                                                            path.retain();
+                                                            let _ = event_tx.send(event).await;
+                                                        }
                                                         let _ = event_tx.send(WaEvent::MessageSentId {
                                                             local_id,
                                                             server_id: MessageId::new(res.message_id.as_str()),
@@ -4192,11 +5185,8 @@ pub fn spawn_whatsapp_worker(
                                     }
                                 }
                                 WaCommand::SendAudio { local_id, chat_jid, path, mime_type, ptt, view_once, duration_secs, waveform, ephemeral_secs } => {
-                                    if let (Ok(target), Ok(bytes)) = (
-                                        chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>(),
-                                        std::fs::read(&path),
-                                    ) {
-                                        match client.upload(bytes, MediaType::Audio, UploadOptions::default()).await {
+                                    if let Ok(target) = chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>() {
+                                        match upload_file(&client, &path, MediaType::Audio).await {
                                             Ok(uploaded) => {
                                                 let mut opts = AudioOptions::default().with_ptt(ptt || view_once);
                                                 if let Some(mime) = mime_type { opts = opts.with_mimetype(mime); }
@@ -4237,42 +5227,78 @@ pub fn spawn_whatsapp_worker(
                                         let _ = client.mark_as_read(&target, sender_parsed.as_ref(), &ids).await;
                                     }
                                 }
-                                WaCommand::SendSticker { local_id, chat_jid, webp_bytes } => {
-                                    if let Ok(target) = chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>() {
-                                        match client.upload(webp_bytes, MediaType::Sticker, UploadOptions::default()).await {
-                                            Ok(uploaded) => {
-                                                let mut sticker = wa::message::StickerMessage::default();
-                                                sticker.url = Some(uploaded.url);
-                                                sticker.direct_path = Some(uploaded.direct_path);
-                                                sticker.media_key = Some(uploaded.media_key.to_vec());
-                                                sticker.file_sha256 = Some(uploaded.file_sha256.to_vec());
-                                                sticker.file_enc_sha256 = Some(uploaded.file_enc_sha256.to_vec());
-                                                sticker.file_length = Some(uploaded.file_length);
-                                                sticker.media_key_timestamp = Some(uploaded.media_key_timestamp);
-                                                sticker.mimetype = Some("image/webp".to_string());
-                                                sticker.width = Some(512);
-                                                sticker.height = Some(512);
-                                                sticker.is_animated = Some(false);
-                                                let mut msg = wa::Message::default();
-                                                msg.sticker_message = MessageField::some(sticker);
-                                                match client.send_message(target, msg).await {
-                                                    Ok(res) => {
-                                                        let _ = event_tx.send(WaEvent::MessageSentId {
-                                                            local_id,
-                                                            server_id: MessageId::new(res.message_id.as_str()),
-                                                            chat_jid,
-                                                        }).await;
-                                                    }
-                                                    Err(e) => {
-                                                        let _ = event_tx.send(WaEvent::Notice(format!("Sticker send failed: {e}"))).await;
-                                                    }
-                                                }
-                                            }
-                                            Err(e) => {
-                                                let _ = event_tx.send(WaEvent::Notice(format!("Sticker upload failed: {e}"))).await;
-                                            }
-                                        }
-                                    }
+                                WaCommand::SendSticker { local_id, local_path, chat_jid, webp_bytes } => {
+                                    let client = client.clone();
+                                    let tx = event_tx.clone();
+                                    let dir = media_dir.clone();
+                                    let slots = network_slots.clone();
+                                    tokio::spawn(async move {
+                                        let send = async {
+                                            let _permit = slots.acquire_owned().await.ok()?;
+                                            let target = chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>().ok()?;
+                                            let (width, height, animated) = crate::sticker::metadata(&webp_bytes)?;
+                                            let hash = crate::sticker::filehash(&webp_bytes);
+                                            let path = match local_path {
+                                                Some(path) => path,
+                                                None => media_cache::persist_media_bytes(&dir, local_id.as_str(), MediaKind::Sticker, "webp", &webp_bytes).ok()?.0,
+                                            };
+                                            let uploaded = client.upload(webp_bytes, MediaType::Sticker, UploadOptions::default()).await.ok()?;
+                                            let mut sticker = wa::message::StickerMessage::default();
+                                            sticker.url = Some(uploaded.url);
+                                            sticker.direct_path = Some(uploaded.direct_path);
+                                            sticker.media_key = Some(uploaded.media_key.to_vec());
+                                            sticker.file_sha256 = Some(uploaded.file_sha256.to_vec());
+                                            sticker.file_enc_sha256 = Some(uploaded.file_enc_sha256.to_vec());
+                                            sticker.file_length = Some(uploaded.file_length);
+                                            sticker.media_key_timestamp = Some(uploaded.media_key_timestamp);
+                                            sticker.mimetype = Some("image/webp".to_string());
+                                            sticker.width = Some(width);
+                                            sticker.height = Some(height);
+                                            sticker.is_animated = Some(animated);
+                                            let mut msg = wa::Message::default();
+                                            msg.sticker_message = MessageField::some(sticker);
+                                            let res = client.send_message(target, msg).await.ok()?;
+                                            let _ = tx.send(WaEvent::StickerSent {
+                                                filehash: hash.clone(), local_path: path.clone(),
+                                            }).await;
+                                            // Some linked devices never echo our own send. Store the acknowledged
+                                            // server ID through the normal idempotent incoming-event path.
+                                            Some(WaEvent::MessageReceived {
+                                                id: MessageId::new(res.message_id.as_str()), chat_jid: chat_jid.clone(),
+                                                sender: "You".into(), direction: MessageDirection::Outgoing, body: String::new(),
+                                                ts: now_unix_secs(), reply_to: None, forwarded: false, rich: RichMessagePayload::default(),
+                                                media: Some(MediaAttachment {
+                                                    kind: MediaKind::Sticker, local_path: Some(path.clone()), thumb_path: Some(path),
+                                                    file_name: Some(hash), mime_type: Some("image/webp".into()), file_size: uploaded.file_length,
+                                                    width: Some(width), height: Some(height),
+                                                }),
+                                            })
+                                        };
+                                        let result = tokio::time::timeout(Duration::from_secs(90), send).await;
+                                        let event = match result {
+                                            Ok(Some(event)) => event,
+                                            Ok(None) => WaEvent::Notice("Sticker send failed. Check the file and connection.".into()),
+                                            Err(_) => WaEvent::Notice("Sticker delivery not confirmed. Check the chat before retrying.".into()),
+                                        };
+                                        let _ = tx.send(event).await;
+                                    });
+                                }
+                                WaCommand::SearchStickers { chat, request, query, offset, api_key, directory } => {
+                                    let client = Arc::clone(&client);
+                                    let tx = event_tx.clone();
+                                    let slots = Arc::clone(&network_slots);
+                                    tokio::spawn(async move {
+                                        let search = async {
+                                            let _permit = slots.acquire_owned().await.map_err(|_| "Search unavailable.")?;
+                                            search_giphy_stickers(&client, &query, &api_key, &directory, offset).await
+                                        };
+                                        let (paths, more, error) = match tokio::time::timeout(Duration::from_secs(35), search).await {
+                                            Ok(Ok((paths, more))) => (paths, more, None),
+                                            Ok(Err(e)) => (vec![], None, Some(e.to_owned())),
+                                            Err(_) => (vec![], None, Some("Sticker search timed out.".into())),
+                                        };
+                                        let _ = tx.send(WaEvent::StickerSearchResults { chat, request, paths, more, error }).await;
+                                    });
                                 }
                                 WaCommand::SearchGifs { query, api_key } => {
                                     let client_bg = Arc::clone(&client);
@@ -4411,16 +5437,13 @@ pub fn spawn_whatsapp_worker(
                                     });
                                 }
                                 WaCommand::SendLocalGif { local_id, chat_jid, path } => {
-                                    if let (Ok(target), Ok(bytes)) = (
-                                        chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>(),
-                                        std::fs::read(&path),
-                                    ) {
+                                    if let Ok(target) = chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>() {
                                         let is_mp4 = path
                                             .extension()
                                             .and_then(|e| e.to_str())
                                             .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "webm"));
                                         let (mtype, msg_res) = if is_mp4 {
-                                            match client.upload(bytes, MediaType::Video, UploadOptions::default()).await {
+                                            match upload_file(&client, &path, MediaType::Video).await {
                                                 Ok(uploaded) => (
                                                     "GIF",
                                                     Ok(video_message(uploaded, VideoOptions::default().with_gif_playback(true))),
@@ -4428,7 +5451,7 @@ pub fn spawn_whatsapp_worker(
                                                 Err(e) => ("GIF", Err(e.to_string())),
                                             }
                                         } else {
-                                            match client.upload(bytes, MediaType::Image, UploadOptions::default()).await {
+                                            match upload_file(&client, &path, MediaType::Image).await {
                                                 Ok(uploaded) => (
                                                     "GIF",
                                                     Ok(image_message(uploaded, ImageOptions::default().with_mimetype("image/gif".to_string()))),
@@ -4456,6 +5479,7 @@ pub fn spawn_whatsapp_worker(
                                     }
                                 }
                                 WaCommand::DownloadMedia {
+                                    background,
                                     message_id,
                                     chat_jid,
                                     kind,
@@ -4465,6 +5489,11 @@ pub fn spawn_whatsapp_worker(
                                     from_me,
                                     view_once_meta,
                                 } => {
+                                    let failure = WaEvent::MediaFailed { chat_jid: chat_jid.clone(), id: message_id.clone() };
+                                    let Some(lease)=downloads.begin(&chat_jid,message_id.as_str()) else {
+                                        if !downloads.contains(&chat_jid, message_id.as_str()) { let _ = event_tx.send(failure).await; }
+                                        continue;
+                                    };
                                     let cached_entry = media_proto_cache
                                         .read()
                                         .ok()
@@ -4477,7 +5506,12 @@ pub fn spawn_whatsapp_worker(
                                         let client_bg = Arc::clone(&client);
                                         let tx_bg = event_tx.clone();
                                         let dir_bg = media_dir.clone();
+                                        let slots=Arc::clone(&network_slots);
                                         tokio::spawn(async move {
+                                            let _lease=lease;
+                                            let attempt = async {
+                                            let Ok(_permit)=slots.acquire_owned().await else {return false;};
+
                                             let ext = media_cache::ext_from_mime_or_name(
                                                 mime_type.as_deref(),
                                                 file_name.as_deref(),
@@ -4495,21 +5529,21 @@ pub fn spawn_whatsapp_worker(
                                                 .or(sender_jid);
 
                                             let mut last_err = String::new();
-                                            let mut dl: Option<Vec<u8>> = None;
+                                            let mut dl = None;
                                             let mut base_owned_opt = cached_entry.map(|mut e| {
                                                 normalize_media_direct_path(&mut e.base);
                                                 e.base
                                             });
 
                                             if let Some(ref base_owned) = base_owned_opt {
-                                                match download_base_media(&client_bg, base_owned, kind).await {
+                                                match download_base_media(&client_bg, base_owned, kind, &dir_bg).await {
                                                     Ok(bytes) => dl = Some(bytes),
                                                     Err(e) => last_err = e,
                                                 }
                                             }
                                             if dl.is_none() {
                                                 if let Some(ref vm) = view_once_meta {
-                                                    match download_from_view_once_meta(&client_bg, vm, kind).await {
+                                                    match download_from_descriptor(&client_bg, vm, kind, &dir_bg, false).await {
                                                         Ok(bytes) => dl = Some(bytes),
                                                         Err(e) => {
                                                             if last_err.is_empty() {
@@ -4555,13 +5589,13 @@ pub fn spawn_whatsapp_worker(
                                                         };
                                                         match client_bg.media_reupload().request(&req).await {
                                                             Ok(MediaRetryResult::Success { direct_path, .. }) => {
-                                                                if let Some(ref mut base_owned) = base_owned_opt {
+                                                                if view_once_meta.is_none() && let Some(ref mut base_owned) = base_owned_opt {
                                                                     apply_refreshed_direct_path(
                                                                         base_owned,
                                                                         kind,
                                                                         direct_path.clone(),
                                                                     );
-                                                                    match download_base_media(&client_bg, base_owned, kind).await {
+                                                                    match download_base_media(&client_bg, base_owned, kind, &dir_bg).await {
                                                                         Ok(bytes) => dl = Some(bytes),
                                                                         Err(e) => last_err = e,
                                                                     }
@@ -4570,7 +5604,7 @@ pub fn spawn_whatsapp_worker(
                                                                     if let Some(mut vm) = view_once_meta.clone() {
                                                                         vm.direct_path = Some(direct_path);
                                                                         vm.url = None;
-                                                                        match download_from_view_once_meta(&client_bg, &vm, kind).await {
+                                                                        match download_from_descriptor(&client_bg, &vm, kind, &dir_bg, true).await {
                                                                             Ok(bytes) => dl = Some(bytes),
                                                                             Err(e) => last_err = e,
                                                                         }
@@ -4595,13 +5629,7 @@ pub fn spawn_whatsapp_worker(
                                             }
 
                                             if let Some(bytes) = dl {
-                                                match media_cache::persist_media_bytes(
-                                                    &dir_bg,
-                                                    message_id.as_str(),
-                                                    kind,
-                                                    &ext,
-                                                    &bytes,
-                                                ) {
+                                                match save_media_download(dir_bg, message_id.as_str().to_owned(), kind, ext, bytes).await {
                                                     Ok((local_path, thumb_path, width, height)) => {
                                                         let _ = tx_bg.send(WaEvent::MediaDownloaded {
                                                             id: message_id,
@@ -4611,10 +5639,12 @@ pub fn spawn_whatsapp_worker(
                                                             width,
                                                             height,
                                                         }).await;
-                                                        let _ = tx_bg.send(WaEvent::Notice("Media downloaded to cache.".to_string())).await;
+                                                        return true;
                                                     }
                                                     Err(e) => {
-                                                        let _ = tx_bg.send(WaEvent::Notice(format!("Failed to save downloaded media: {e}"))).await;
+                                                        if !background {
+                                                            let _ = tx_bg.send(WaEvent::Notice(format!("Failed to save downloaded media: {e}"))).await;
+                                                        }
                                                     }
                                                 }
                                             } else {
@@ -4623,10 +5653,16 @@ pub fn spawn_whatsapp_worker(
                                                 } else {
                                                     format!("Media download failed: {last_err}")
                                                 };
-                                                let _ = tx_bg.send(WaEvent::Notice(detail)).await;
+                                                if !background { let _ = tx_bg.send(WaEvent::Notice(detail)).await; }
+                                            }
+                                            false
+                                            };
+                                            if !tokio::time::timeout(Duration::from_secs(75), attempt).await.unwrap_or(false) {
+                                                let _ = tx_bg.send(failure).await;
                                             }
                                         });
                                     } else if let Some(info) = undecrypt_info {
+                                        let _ = event_tx.send(failure).await;
                                         let client_bg = Arc::clone(&client);
                                         let tx_bg = event_tx.clone();
                                         tokio::spawn(async move {
@@ -4634,6 +5670,7 @@ pub fn spawn_whatsapp_worker(
                                             let _ = tx_bg.send(WaEvent::Notice("Requested message resend from primary phone (PDO).".to_string())).await;
                                         });
                                     } else {
+                                        let _ = event_tx.send(failure).await;
                                         let _ = event_tx.send(WaEvent::Notice("Media metadata is not cached in this session (re-sync or ask sender to resend).".to_string())).await;
                                     }
                                 }
@@ -4769,10 +5806,10 @@ pub fn spawn_whatsapp_worker(
                                         let _ = event_tx.send(WaEvent::Notice(format!("Privacy update failed: {e}"))).await;
                                     }
                                 }
-                                WaCommand::UpdateDefaultDisappearing { duration_secs } => {
-                                    if let Err(e) = client.set_default_disappearing_mode(duration_secs).await {
-                                        let _ = event_tx.send(WaEvent::Notice(format!("Disappearing timer update failed: {e}"))).await;
-                                    }
+                                WaCommand::UpdateDefaultDisappearing(timer) => {
+                                    let result = client.set_default_disappearing_mode(timer.as_seconds()).await
+                                        .map(|_| timer).map_err(|err| err.to_string());
+                                    let _ = event_tx.send(WaEvent::DefaultTimerResult(result)).await;
                                 }
                                 WaCommand::UpdateOwnProfile { push_name, about, avatar_jpeg } => {
                                     if let Some(name) = push_name {
@@ -4856,8 +5893,11 @@ pub fn spawn_whatsapp_worker(
                                                 pinned: false,
                                                 archived: false,
                                                 muted_until: 0,
+                                                locked: false,
+                                                ephemeral_secs: None,
                                                 messages: Vec::new(),
-                                            }])).await;
+                                                partial: false,
+                                            }], None)).await;
                                             let _ = event_tx.send(WaEvent::Notice("Group created.".to_string())).await;
                                         }
                                         Err(e) => {
@@ -4865,11 +5905,14 @@ pub fn spawn_whatsapp_worker(
                                         }
                                     }
                                 }
-                                WaCommand::FetchGroupInfo { jid } => {
+                                WaCommand::FetchGroupInfo { jid,serial } => {
                                     if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
                                         let client_bg = Arc::clone(&client);
                                         let tx_bg = event_tx.clone();
+                                        let slots=Arc::clone(&network_slots);
                                         tokio::spawn(async move {
+                                            let Ok(_permit)=slots.acquire_owned().await else {return;};
+                                            let _timer=crate::profile::Timer::new("group_metadata");
                                             match client_bg.groups().fetch_metadata(&target).await {
                                             Ok(mut meta) => {
                                                 client_bg.groups().resolve_participant_addresses(&mut meta).await;
@@ -4879,7 +5922,6 @@ pub fn spawn_whatsapp_worker(
                                                 let mut i_am_participant = false;
                                                 let mut i_am_admin = false;
                                                 let mut aliases: Vec<(String, String, String)> = Vec::new();
-                                                let mut avatar_targets: Vec<String> = vec![meta.id.to_string()];
                                                 let participants: Vec<GroupMemberInfo> = meta.participants.into_iter().map(|p| {
                                                     let pn_user = p.phone_number.as_ref().map(|j| j.user.to_string()).unwrap_or_else(|| {
                                                         if p.jid.is_pn() { p.jid.user.to_string() } else { String::new() }
@@ -4903,9 +5945,6 @@ pub fn spawn_whatsapp_worker(
                                                     } else {
                                                         p.jid.to_string()
                                                     };
-                                                    if avatar_targets.len() < 25 {
-                                                        avatar_targets.push(j_str.clone());
-                                                    }
                                                     let display = if !pn_user.is_empty() {
                                                         formatting::format_e164_digits(&pn_user)
                                                     } else {
@@ -4923,49 +5962,27 @@ pub fn spawn_whatsapp_worker(
                                                 if !aliases.is_empty() {
                                                     let _ = tx_bg.send(WaEvent::ContactsDiscovered(aliases)).await;
                                                 }
-                                                let _ = tx_bg.send(WaEvent::GroupInfoLoaded(GroupInfoData {
+                                                let _ = tx_bg.send(WaEvent::GroupInfoLoaded(serial,GroupInfoData {
                                                     jid: meta.id.to_string(),
                                                     subject: meta.subject.unwrap_or_default(),
                                                     description: meta.description.unwrap_or_default(),
                                                     participants,
-                                                    is_announcement: meta.is_announcement,
-                                                    is_locked: meta.is_locked,
+                                                    permissions: [
+                                                        (Permission::Locked, meta.is_locked),
+                                                        (Permission::Announcements, meta.is_announcement),
+                                                        (Permission::Approval, meta.membership_approval),
+                                                        (Permission::History, meta.has_group_history),
+                                                        (Permission::LimitSharing, meta.is_limit_sharing_enabled),
+                                                        (Permission::Forwarding, meta.no_frequently_forwarded),
+                                                        (Permission::Reports, meta.allow_admin_reports),
+                                                        (Permission::AddMembers, matches!(meta.member_add_mode, Some(MemberAddMode::AdminAdd))),
+                                                        (Permission::InviteLinks, matches!(meta.member_link_mode, Some(whatsapp_rust::wacore::iq::groups::MemberLinkMode::AdminLink))),
+                                                        (Permission::ShareHistory, matches!(meta.member_share_history_mode, Some(whatsapp_rust::wacore::types::wire_enums::MemberShareHistoryMode::AdminShare))),
+                                                    ].into_iter().filter_map(|(p, on)| on.then_some(p)).collect(),
+                                                    disappearing_secs: meta.ephemeral.and_then(|e| e.expiration).unwrap_or(0),
                                                     i_am_participant,
                                                     i_am_admin,
                                                 })).await;
-                                                for av_jid in avatar_targets {
-                                                    if let Ok(parsed) = av_jid.parse::<whatsapp_rust::prelude::Jid>() {
-                                                        let is_grp = av_jid.ends_with("@g.us");
-                                                        let target_pic = if is_grp {
-                                                            ProfilePictureTarget::Group(&parsed)
-                                                        } else {
-                                                            ProfilePictureTarget::Contact(&parsed)
-                                                        };
-                                                        if let Ok(lookup) = client_bg
-                                                            .pictures()
-                                                            .lookup(ProfilePictureRequest::new(
-                                                                target_pic,
-                                                                ProfilePictureType::Preview,
-                                                            ))
-                                                            .await
-                                                        {
-                                                            if let Some(pic) = lookup.into_found() {
-                                                                if let Ok(resp) = client_bg
-                                                                    .http_client()
-                                                                    .execute(HttpRequest::get(pic.url))
-                                                                    .await
-                                                                {
-                                                                    let _ = tx_bg
-                                                                        .send(WaEvent::AvatarLoaded {
-                                                                            jid: av_jid,
-                                                                            bytes: resp.body,
-                                                                        })
-                                                                        .await;
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
                                             }
                                             Err(e) => {
                                                 let err_low = e.to_string().to_ascii_lowercase();
@@ -4981,7 +5998,6 @@ pub fn spawn_whatsapp_worker(
                                                         .send(WaEvent::GroupMembershipChanged {
                                                             jid,
                                                             is_participant: false,
-                                                            is_announcement: None,
                                                         })
                                                         .await;
                                                 }
@@ -5019,6 +6035,9 @@ pub fn spawn_whatsapp_worker(
                                                         verified: matches!(n.verification, NewsletterVerification::Verified),
                                                         invite_code: n.invite_code,
                                                         is_admin,
+                                                        last_preview: String::new(),
+                                                        last_ts: 0,
+                                                        unread_count: 0,
                                                     }
                                                 }).collect();
                                                 let _ = tx_bg.send(WaEvent::ChannelsLoaded(items)).await;
@@ -5048,19 +6067,21 @@ pub fn spawn_whatsapp_worker(
                                         }
                                     });
                                 }
-                                WaCommand::FetchChannelPosts { jid } => {
+                                WaCommand::FetchChannelPosts { jid,before,serial } => {
+                                    if let Some(old)=channel_task.take(){old.abort();}
+                                    let allow_photos=auto_dl.read().is_ok_and(|cfg|cfg.photos);
                                     if let Ok(parsed) = jid.parse::<whatsapp_rust::prelude::Jid>() {
                                         let client_bg = Arc::clone(&client);
                                         let tx_bg = event_tx.clone();
                                         let jid_str = jid.clone();
                                         let media_dir_bg = media_dir.clone();
                                         let proto_cache_bg = Arc::clone(&media_proto_cache);
-                                        tokio::spawn(async move {
-                                            let meta_opt = client_bg
+                                        channel_task=Some(tokio::spawn(async move {
+                                            let meta_opt = if before.is_some(){None}else{client_bg
                                                 .newsletter()
                                                 .get_metadata(&parsed)
                                                 .await
-                                                .ok();
+                                                .ok()};
                                             let subscribers = meta_opt.as_ref().map(|m| m.subscriber_count);
                                             let is_admin = meta_opt.as_ref().map(|m| {
                                                 matches!(m.role, Some(NewsletterRole::Owner | NewsletterRole::Admin))
@@ -5084,13 +6105,15 @@ pub fn spawn_whatsapp_worker(
                                                     }
                                                 }
                                             }
-                                            match client_bg.newsletter().get_messages(parsed, 30, None).await {
+                                            match client_bg.newsletter().get_messages(parsed, 30, before).await {
                                                 Ok(msgs) => {
+                                                    let next=msgs.iter().map(|m|m.server_id).filter(|id|*id>0 && before.is_none_or(|b|*id<b)).min().filter(|_|msgs.len()>=30);
                                                     let mut photo_dl_jobs: Vec<(u64, wa::Message, String)> = Vec::new();
                                                     let mut posts: Vec<ChannelPost> = msgs
                                                         .into_iter()
                                                         .filter_map(|nm| {
-                                                            let mut body = String::new();
+                                                        let mut body = String::new();
+                                                        let mut poll_options = Vec::new();
                                                             let mut media_label = None;
                                                             let mut media_kind = None;
                                                             let mut thumb_path = None;
@@ -5111,7 +6134,7 @@ pub fn spawn_whatsapp_worker(
                                                                     let cached_img = media_dir_bg.join(format!("{thumb_key}.{ext}"));
                                                                     if cached_img.is_file() {
                                                                         local_path = Some(cached_img);
-                                                                    } else {
+                                                                    } else if allow_photos && img.file_length.unwrap_or(0)<=MAX_AUTO_DOWNLOAD_BYTES {
                                                                         photo_dl_jobs.push((nm.server_id, base.clone(), ext));
                                                                     }
                                                                     if let Ok(mut g) = proto_cache_bg.write() {
@@ -5170,7 +6193,10 @@ pub fn spawn_whatsapp_worker(
                                                                 } else if base.sticker_message.as_option().is_some() {
                                                                     media_label = Some("Sticker".to_string());
                                                                     media_kind = Some(MediaKind::Sticker);
-                                                                } else if let Some(poll) = base.poll_creation_message.as_option().or_else(|| base.poll_creation_message_v3.as_option()) {
+                                                            } else if let Some(poll) = base.poll_creation_message.as_option()
+                                                                .or_else(|| base.poll_creation_message_v2.as_option())
+                                                                .or_else(|| base.poll_creation_message_v3.as_option()) {
+                                                                poll_options = poll.options.iter().filter_map(|o| o.option_name.clone()).collect();
                                                                     media_label = Some("Poll".to_string());
                                                                     body = poll.name.clone().unwrap_or_else(|| "Channel Poll".to_string());
                                                                 } else if let Some(ev) = base.event_message.as_option() {
@@ -5178,8 +6204,19 @@ pub fn spawn_whatsapp_worker(
                                                                     body = ev.name.clone().unwrap_or_else(|| "Channel Event".to_string());
                                                                 } else if let Some(ext) = base.extended_text_message.as_option() {
                                                                     body = ext.text.clone().unwrap_or_default();
+                                                                    for line in [ext.title.as_deref(), ext.description.as_deref()].into_iter().flatten(){
+                                                                        if !line.is_empty() && !body.contains(line){body.push('\n');body.push_str(line);}
+                                                                    }
+                                                                    thumb_path=ext.jpeg_thumbnail.as_deref().and_then(|b|media_cache::persist_inline_thumbnail(&media_dir_bg,&thumb_key,b));
                                                                 } else if let Some(t) = proto.text_content() {
                                                                     body = t.to_string();
+                                                                }
+                                                            }
+                                                            if let Some(proto)=nm.message.as_ref(){
+                                                                if body.trim().is_empty(){body=proto.text_content().unwrap_or_default().to_string();}
+                                                                if matches!(media_kind,Some(MediaKind::Document|MediaKind::Sticker|MediaKind::Audio)) && let Ok(mut g)=proto_cache_bg.write(){
+                                                                    if g.len()>=MAX_DOWNLOAD_CACHE_ENTRIES && let Some(k)=g.keys().next().cloned(){g.remove(&k);}
+                                                                    g.insert(thumb_key.clone(),CachedMediaEntry{base:strip_thumbnails_for_cache(proto.get_base_message().clone()),sender_jid:None,from_me:false});
                                                                 }
                                                             }
                                                             // Skip empty protocol / revoked tombstone entries so no blank cards appear.
@@ -5192,6 +6229,7 @@ pub fn spawn_whatsapp_worker(
                                                                 .map(|r| (r.code, r.count))
                                                                 .collect();
                                                             Some(ChannelPost {
+                                                                poll_options,
                                                                 server_id: nm.server_id,
                                                                 message_id: nm
                                                                     .message_id
@@ -5208,18 +6246,19 @@ pub fn spawn_whatsapp_worker(
                                                             })
                                                         })
                                                         .collect();
-                                                    posts.sort_by_key(|p| p.ts);
-                                                    let _ = tx_bg.send(WaEvent::ChannelPostsLoaded {
+                                                    posts.sort_by_key(|p| std::cmp::Reverse((p.ts,p.server_id)));
+                                                    let _ = tx_bg.send(WaEvent::ChannelPostsLoaded {next,serial,
                                                         jid: jid_str.clone(),
                                                         posts,
                                                         subscribers,
                                                         is_admin,
                                                     }).await;
-                                                    for (sid, base_msg, ext) in photo_dl_jobs.into_iter().rev().take(6) {
+                                                    photo_dl_jobs.sort_by_key(|p|std::cmp::Reverse(p.0));
+                                                    for (sid, base_msg, ext) in photo_dl_jobs.into_iter().take(4) {
                                                         let jid_part = jid_str.split('@').next().unwrap_or(&jid_str);
                                                         let key = format!("ch_{jid_part}_{sid}");
-                                                        if let Ok(bytes) = download_base_media(&client_bg, &base_msg, MediaKind::Image).await {
-                                                            if let Ok((lp, _, _, _)) = media_cache::persist_media_bytes(&media_dir_bg, &key, MediaKind::Image, &ext, &bytes) {
+                                                        if let Ok(bytes) = download_base_media(&client_bg, &base_msg, MediaKind::Image, &media_dir_bg).await {
+                                                            if let Ok((lp, _, _, _)) = save_media_download(media_dir_bg.clone(), key, MediaKind::Image, ext, bytes).await {
                                                                 let _ = tx_bg.send(WaEvent::ChannelMediaDownloaded {
                                                                     channel_jid: jid_str.clone(),
                                                                     server_id: sid,
@@ -5231,13 +6270,15 @@ pub fn spawn_whatsapp_worker(
                                                 }
                                                 Err(e) => {
                                                     let detail = format_error_chain(&e);
-                                                    let _ = tx_bg.send(WaEvent::ChannelPostsError {
+                                                    let _ = tx_bg.send(WaEvent::ChannelPostsError {serial,
                                                         jid: jid_str,
                                                         error: detail,
                                                     }).await;
                                                 }
                                             }
-                                        });
+                                        }));
+                                    } else {
+                                        let _=event_tx.send(WaEvent::ChannelPostsError{jid,serial,error:"Invalid channel address.".into()}).await;
                                     }
                                 }
                                 WaCommand::DownloadChannelMedia { channel_jid, server_id, kind } => {
@@ -5256,10 +6297,11 @@ pub fn spawn_whatsapp_worker(
                                                 MediaKind::Video => "mp4",
                                                 MediaKind::Audio => "ogg",
                                                 MediaKind::Sticker => "webp",
+                                                MediaKind::Document => "bin",
                                                 _ => "jpg",
                                             };
-                                            if let Ok(bytes) = download_base_media(&client_bg, &base_msg, kind).await {
-                                                if let Ok((lp, _, _, _)) = media_cache::persist_media_bytes(&media_dir_bg, &cache_key, kind, ext, &bytes) {
+                                            if let Ok(bytes) = download_base_media(&client_bg, &base_msg, kind, &media_dir_bg).await {
+                                                if let Ok((lp, _, _, _)) = save_media_download(media_dir_bg, cache_key, kind, ext.into(), bytes).await {
                                                     let _ = tx_bg.send(WaEvent::ChannelMediaDownloaded {
                                                         channel_jid,
                                                         server_id,
@@ -5319,6 +6361,9 @@ pub fn spawn_whatsapp_worker(
                                                                 verified: matches!(n.verification, NewsletterVerification::Verified),
                                                                 invite_code: n.invite_code,
                                                                 is_admin: matches!(n.role, Some(NewsletterRole::Owner | NewsletterRole::Admin)),
+                                                                last_preview: String::new(),
+                                                                last_ts: 0,
+                                                                unread_count: 0,
                                                             }).collect();
                                                             let _ = tx_bg.send(WaEvent::ChannelsLoaded(items)).await;
                                                         }
@@ -5338,94 +6383,91 @@ pub fn spawn_whatsapp_worker(
                                     let client_bg = Arc::clone(&client);
                                     let tx_bg = event_tx.clone();
                                     tokio::spawn(async move {
+                                        let mut parent_map: HashMap<String, (whatsapp_rust::prelude::Jid, Option<String>, Vec<(String, String)>)> = HashMap::new();
+                                        let mut last_err: Option<String> = None;
                                         match client_bg.community().list_participating().await {
                                             Ok(list) => {
-                                                let mut items = Vec::new();
-                                                let mut pic_jids: Vec<String> = Vec::new();
                                                 for ov in list {
-                                                    let subs: Vec<(String, String)> = client_bg
-                                                        .community()
-                                                        .get_subgroups(&ov.id)
-                                                        .await
-                                                        .unwrap_or_default()
-                                                        .into_iter()
-                                                        .map(|s| (s.id.to_string(), s.subject))
-                                                        .collect();
-                                                    let comm_jid = ov.id.to_string();
-                                                    pic_jids.push(comm_jid.clone());
-                                                    for (sg_jid, _) in subs.iter().take(4) {
-                                                        if !pic_jids.iter().any(|x| x == sg_jid) {
-                                                            pic_jids.push(sg_jid.clone());
-                                                        }
-                                                    }
-                                                    items.push(CommunityItem {
-                                                        jid: comm_jid,
-                                                        name: ov.subject.unwrap_or_else(|| ov.id.to_string()),
-                                                        description: String::new(),
-                                                        subgroups: subs,
-                                                    });
-                                                }
-                                                let _ = tx_bg.send(WaEvent::CommunitiesLoaded(items)).await;
-                                                // Fetch real community & linked subgroup icons in background.
-                                                for gjid in pic_jids.into_iter().take(48) {
-                                                    if let Ok(parsed) = gjid.parse::<whatsapp_rust::prelude::Jid>() {
-                                                        if let Ok(lookup) = client_bg
-                                                            .pictures()
-                                                            .lookup(ProfilePictureRequest::new(
-                                                                ProfilePictureTarget::Group(&parsed),
-                                                                ProfilePictureType::Preview,
-                                                            ))
-                                                            .await
-                                                        {
-                                                            if let Some(pic) = lookup.into_found() {
-                                                                if let Ok(resp) = client_bg
-                                                                    .http_client()
-                                                                    .execute(HttpRequest::get(pic.url))
-                                                                    .await
-                                                                {
-                                                                    if resp.status_code == 200 && !resp.body.is_empty() {
-                                                                        let _ = tx_bg
-                                                                            .send(WaEvent::AvatarLoaded {
-                                                                                jid: gjid,
-                                                                                bytes: resp.body,
-                                                                            })
-                                                                            .await;
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
+                                                    let key = ov.id.to_string();
+                                                    parent_map.entry(key).or_insert_with(|| (ov.id, ov.subject, Vec::new()));
                                                 }
                                             }
                                             Err(e) => {
-                                                let detail = format_error_chain(&e);
-                                                let _ = tx_bg.send(WaEvent::CommunitiesError(detail.clone())).await;
-                                                let _ = tx_bg.send(WaEvent::Notice(format!("Communities fetch failed: {detail}"))).await;
+                                                last_err = Some(format_error_chain(&e));
                                             }
                                         }
-                                    });
-                                }
-                                WaCommand::UpdateGroupSubject { jid, subject } => {
-                                    if let (Ok(target), Ok(subj)) = (
-                                        jid.parse::<whatsapp_rust::prelude::Jid>(),
-                                        GroupSubject::new(subject),
-                                    ) {
-                                        match client.groups().set_subject(target, subj).await {
-                                            Ok(_) => { let _ = event_tx.send(WaEvent::Notice("Group name updated.".to_string())).await; }
-                                            Err(e) => { let _ = event_tx.send(WaEvent::Notice(format!("Group name update failed: {e}"))).await; }
+                                        // Also discover Communities via participating subgroups (`GroupHierarchy::Subgroup { parent, .. }`)
+                                        // so communities still appear even when `<participating>` omits `<parent>` flags.
+                                        if let Ok(all_groups) = client_bg.groups().list_participating().await {
+                                            for ov in all_groups {
+                                                match ov.hierarchy {
+                                                    GroupHierarchy::Community => {
+                                                        let key = ov.id.to_string();
+                                                        let entry = parent_map.entry(key).or_insert_with(|| (ov.id, ov.subject.clone(), Vec::new()));
+                                                        if entry.1.is_none() {
+                                                            entry.1 = ov.subject;
+                                                        }
+                                                    }
+                                                    GroupHierarchy::Subgroup { parent, .. } => {
+                                                        let pkey = parent.to_string();
+                                                        let sg_jid = ov.id.to_string();
+                                                        let sg_name = ov.subject.unwrap_or_else(|| sg_jid.clone());
+                                                        let entry = parent_map.entry(pkey).or_insert_with(|| (parent, None, Vec::new()));
+                                                        if !entry.2.iter().any(|(j, _)| j == &sg_jid) {
+                                                            entry.2.push((sg_jid, sg_name));
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
                                         }
-                                    }
-                                }
-                                WaCommand::UpdateGroupDescription { jid, description } => {
-                                    if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
-                                        let desc_val = description
-                                            .filter(|s| !s.trim().is_empty())
-                                            .and_then(|s| GroupDescription::new(s).ok());
-                                        match client.groups().set_description(target, desc_val, PreviousDescription::Resolve).await {
-                                            Ok(_) => { let _ = event_tx.send(WaEvent::Notice("Group description updated.".to_string())).await; }
-                                            Err(e) => { let _ = event_tx.send(WaEvent::Notice(format!("Group description update failed: {e}"))).await; }
+                                        if parent_map.is_empty() {
+                                            if let Some(detail) = last_err {
+                                                let _ = tx_bg.send(WaEvent::CommunitiesError(detail.clone())).await;
+                                                let _ = tx_bg.send(WaEvent::Notice(format!("Communities fetch failed: {detail}"))).await;
+                                                return;
+                                            }
                                         }
-                                    }
+                                        let mut items = Vec::new();
+                                        for (comm_jid, (parsed_parent, mut subj_opt, fallback_subs)) in parent_map {
+                                            let mut desc = String::new();
+                                            if subj_opt.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                                                if let Ok(meta) = client_bg.groups().fetch_metadata(&parsed_parent).await {
+                                                    if let Some(s) = meta.subject.filter(|s| !s.trim().is_empty()) {
+                                                        subj_opt = Some(s);
+                                                    }
+                                                    desc = meta.description.unwrap_or_default();
+                                                }
+                                            }
+                                            let mut subs: Vec<(String, String)> = client_bg
+                                                .community()
+                                                .get_subgroups(&parsed_parent)
+                                                .await
+                                                .unwrap_or_default()
+                                                .into_iter()
+                                                .map(|s| (s.id.to_string(), if s.is_default_sub_group {"Announcements".into()}else{s.subject}))
+                                                .collect();
+                                            for (fg_jid, fg_name) in fallback_subs {
+                                                if !subs.iter().any(|(j, _)| j == &fg_jid) {
+                                                    subs.push((fg_jid, fg_name));
+                                                }
+                                            }
+                                            let mut seen=std::collections::HashSet::new();
+                                            subs.retain(|(jid,_)|jid!=&comm_jid && seen.insert(jid.clone()));
+                                            subs.sort_by_key(|(_,s)|s!="Announcements");
+                                            let comm_name = subj_opt
+                                                .filter(|s| !s.trim().is_empty())
+                                                .unwrap_or_else(|| "WhatsApp Community".to_string());
+                                            items.push(CommunityItem {
+                                                jid: comm_jid,
+                                                name: comm_name,
+                                                description: desc,
+                                                subgroups: subs,
+                                            });
+                                        }
+                                        items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                                        let _ = tx_bg.send(WaEvent::CommunitiesLoaded(items)).await;
+                                        });
                                 }
                                 WaCommand::AddGroupParticipants { jid, phones } => {
                                     if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
@@ -5438,7 +6480,7 @@ pub fn spawn_whatsapp_worker(
                                             .collect();
                                         if !members.is_empty() {
                                             match client.groups().add_participants(target, &members).await {
-                                                Ok(_) => { let _ = event_tx.send(WaEvent::Notice("Participants added to group.".to_string())).await; }
+                                                Ok(items) => { let _ = event_tx.send(settings::participant_notice(&items, "Participants added to group.")).await; }
                                                 Err(e) => { let _ = event_tx.send(WaEvent::Notice(format!("Add participants failed: {e}"))).await; }
                                             }
                                         }
@@ -5452,7 +6494,7 @@ pub fn spawn_whatsapp_worker(
                                             .collect();
                                         if !members.is_empty() {
                                             match client.groups().remove_participants(target, &members).await {
-                                                Ok(_) => { let _ = event_tx.send(WaEvent::Notice("Participant removed from group.".to_string())).await; }
+                                                Ok(items) => { let _ = event_tx.send(settings::participant_notice(&items, "Participant removed from group.")).await; }
                                                 Err(e) => { let _ = event_tx.send(WaEvent::Notice(format!("Remove participant failed: {e}"))).await; }
                                             }
                                         }
@@ -5469,9 +6511,9 @@ pub fn spawn_whatsapp_worker(
                                             client.groups().demote_participants(target, &[member]).await
                                         };
                                         match res {
-                                            Ok(_) => {
+                                            Ok(items) => {
                                                 let msg = if promote { "Promoted to group admin." } else { "Dismissed as group admin." };
-                                                let _ = event_tx.send(WaEvent::Notice(msg.to_string())).await;
+                                                let _ = event_tx.send(settings::participant_notice(&items, msg)).await;
                                             }
                                             Err(e) => { let _ = event_tx.send(WaEvent::Notice(format!("Admin role update failed: {e}"))).await; }
                                         }
@@ -5499,43 +6541,22 @@ pub fn spawn_whatsapp_worker(
                                         Err(e) => { let _ = event_tx.send(WaEvent::Notice(format!("Join group failed: {e}"))).await; }
                                     }
                                 }
-                                WaCommand::SetGroupLocked { jid, locked } => {
-                                    if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
-                                        match client.groups().set_locked(target, locked).await {
-                                            Ok(_) => { let _ = event_tx.send(WaEvent::Notice(if locked { "Group settings locked to admins." } else { "All members can edit group info." }.to_string())).await; }
-                                            Err(e) => { let _ = event_tx.send(WaEvent::Notice(format!("Group lock failed: {e}"))).await; }
-                                        }
-                                    }
-                                }
-                                WaCommand::SetGroupAnnounce { jid, announce } => {
-                                    if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
-                                        match client.groups().set_announce(target, announce).await {
-                                            Ok(_) => { let _ = event_tx.send(WaEvent::Notice(if announce { "Only admins can send messages." } else { "All members can send messages." }.to_string())).await; }
-                                            Err(e) => { let _ = event_tx.send(WaEvent::Notice(format!("Group announce mode failed: {e}"))).await; }
-                                        }
-                                    }
-                                }
-                                WaCommand::SetGroupApproval { jid, enabled } => {
-                                    if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
-                                        let mode = if enabled { MembershipApprovalMode::On } else { MembershipApprovalMode::Off };
-                                        match client.groups().set_membership_approval(target, mode).await {
-                                            Ok(_) => { let _ = event_tx.send(WaEvent::Notice(if enabled { "Admin approval required for new members." } else { "Admin approval disabled." }.to_string())).await; }
-                                            Err(e) => { let _ = event_tx.send(WaEvent::Notice(format!("Approval setting failed: {e}"))).await; }
-                                        }
-                                    }
-                                }
                                 WaCommand::FetchGroupJoinRequests { jid } => {
                                     if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
                                         let client_bg = Arc::clone(&client);
                                         let tx_bg = event_tx.clone();
                                         tokio::spawn(async move {
-                                            if let Ok(reqs) = client_bg.groups().get_membership_requests(target).await {
-                                                let items = reqs.into_iter().map(|r| GroupJoinRequest {
-                                                    jid: r.jid.to_string(),
-                                                    requested_at: r.request_time.unwrap_or(0) as i64,
-                                                }).collect();
-                                                let _ = tx_bg.send(WaEvent::GroupJoinRequestsLoaded { jid, requests: items }).await;
-                                            }
+                                            let event = match client_bg.groups().get_membership_requests(target).await {
+                                                Ok(reqs) => WaEvent::GroupJoinRequestsLoaded {
+                                                    jid,
+                                                    requests: reqs.into_iter().map(|r| GroupJoinRequest {
+                                                        jid: r.jid.to_string(),
+                                                        requested_at: r.request_time.unwrap_or(0) as i64,
+                                                    }).collect(),
+                                                },
+                                                Err(err) => WaEvent::Error(format!("Could not load join requests: {err}")),
+                                            };
+                                            let _ = tx_bg.send(event).await;
                                         });
                                     }
                                 }
@@ -5549,9 +6570,13 @@ pub fn spawn_whatsapp_worker(
                                         } else {
                                             client.groups().reject_membership_requests(target, &[member]).await
                                         };
-                                        if let Err(e) = res {
-                                            let _ = event_tx.send(WaEvent::Notice(format!("Join request action failed: {e}"))).await;
-                                        }
+                                        let event = match res {
+                                            Ok(items) if items.first().is_some_and(|item| item.is_ok()) =>
+                                                WaEvent::GroupJoinRequestHandled { jid, member_jid, approved: approve },
+                                            Ok(_) => WaEvent::Error("WhatsApp did not confirm the request change.".into()),
+                                            Err(err) => WaEvent::Error(format!("Join request action failed: {err}")),
+                                        };
+                                        let _ = event_tx.send(event).await;
                                     }
                                 }
                                 WaCommand::LeaveGroup { jid } => {
@@ -5562,7 +6587,6 @@ pub fn spawn_whatsapp_worker(
                                                     .send(WaEvent::GroupMembershipChanged {
                                                         jid,
                                                         is_participant: false,
-                                                        is_announcement: None,
                                                     })
                                                     .await;
                                                 let _ = event_tx.send(WaEvent::Notice("Left group.".to_string())).await;
@@ -5571,18 +6595,9 @@ pub fn spawn_whatsapp_worker(
                                         }
                                     }
                                 }
-                                WaCommand::SetChatDisappearing { chat_jid, duration_secs } => {
-                                    if let Ok(target) = chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>() {
-                                        let res: Result<(), String> = if chat_jid.as_str().ends_with("@g.us") {
-                                            client.groups().set_ephemeral(target, duration_secs).await.map_err(|e| e.to_string())
-                                        } else {
-                                            client.set_chat_disappearing_timer(target, duration_secs).await.map(|_| ()).map_err(|e| e.to_string())
-                                        };
-                                        match res {
-                                            Ok(_) => { let _ = event_tx.send(WaEvent::Notice("Disappearing messages timer updated for this chat.".to_string())).await; }
-                                            Err(e) => { let _ = event_tx.send(WaEvent::Notice(format!("Disappearing timer failed: {e}"))).await; }
-                                        }
-                                    }
+                                WaCommand::UpdateChatSetting { chat_jid, setting, photo } => {
+                                    let response = settings::update(&client, chat_jid, setting, photo).await;
+                                    let _ = event_tx.send(response).await;
                                 }
                                 WaCommand::SetChatTheme { chat_jid, theme_id } => {
                                     if let Ok(target) = chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>() {
@@ -5592,7 +6607,10 @@ pub fn spawn_whatsapp_worker(
                                             client.chat_themes().set(target, ChatTheme::color_scheme(theme_id.clone())).await
                                         };
                                         match res {
-                                            Ok(_) => { let _ = event_tx.send(WaEvent::Notice("Chat theme synced.".to_string())).await; }
+                                            Ok(_) => {
+                                                let _ = event_tx.send(WaEvent::ChatThemeSynced { chat_jid, theme_id }).await;
+                                                let _ = event_tx.send(WaEvent::Notice("Chat theme updated.".into())).await;
+                                            }
                                             Err(e) => { let _ = event_tx.send(WaEvent::Notice(format!("Chat theme update failed: {e}"))).await; }
                                         }
                                     }
@@ -5654,6 +6672,9 @@ pub fn spawn_whatsapp_worker(
                                                         verified: matches!(n.verification, NewsletterVerification::Verified),
                                                         invite_code: n.invite_code,
                                                         is_admin: matches!(n.role, Some(NewsletterRole::Owner | NewsletterRole::Admin)),
+                                                        last_preview: String::new(),
+                                                        last_ts: 0,
+                                                        unread_count: 0,
                                                     }).collect();
                                                     let _ = tx_bg.send(WaEvent::ChannelsLoaded(items)).await;
                                                 }
@@ -5784,8 +6805,10 @@ pub fn spawn_whatsapp_worker(
                                             &parsed,
                                             StatusSendOptions::default().with_privacy(priv_setting),
                                         ).await {
-                                            Ok(_) => {
-                                                let _ = event_tx.send(WaEvent::Notice("Status published to your contacts.".to_string())).await;
+                                            Ok(sent) => {
+                                                let _ = event_tx.send(published_status(
+                                                    sent.message_id.as_str(), &parsed, text, Some(background_argb), None,
+                                                )).await;
                                             }
                                             Err(e) => {
                                                 let _ = event_tx.send(WaEvent::Notice(format!("Status post failed: {e}"))).await;
@@ -5800,18 +6823,14 @@ pub fn spawn_whatsapp_worker(
                                         .collect();
                                     if parsed.is_empty() {
                                         let _ = event_tx.send(WaEvent::Notice("No contacts available to receive status update.".to_string())).await;
-                                    } else if let Ok(bytes) = std::fs::read(&path) {
+                                    } else {
                                         let priv_setting = match audience {
                                             StatusAudience::Contacts => StatusPrivacySetting::Contacts,
                                             StatusAudience::AllowList => StatusPrivacySetting::AllowList,
                                             StatusAudience::DenyList => StatusPrivacySetting::DenyList,
                                         };
-                                        let thumb = ::image::load_from_memory(&bytes)
-                                            .ok()
-                                            .and_then(|img| media_cache::encode_jpeg_thumbnail(&img, 160).ok())
-                                            .unwrap_or_default();
-                                        match client.upload(bytes, MediaType::Image, UploadOptions::default()).await {
-                                            Ok(uploaded) => {
+                                        match upload_status_photo(&client, &path).await {
+                                            Ok((uploaded, thumb)) => {
                                                 match client.status().send_image(
                                                     uploaded,
                                                     thumb,
@@ -5819,8 +6838,11 @@ pub fn spawn_whatsapp_worker(
                                                     &parsed,
                                                     StatusSendOptions::default().with_privacy(priv_setting),
                                                 ).await {
-                                                    Ok(_) => {
-                                                        let _ = event_tx.send(WaEvent::Notice("Photo status published to your contacts.".to_string())).await;
+                                                    Ok(sent) => {
+                                                        let _ = event_tx.send(published_status(
+                                                            sent.message_id.as_str(), &parsed, caption.unwrap_or_default(),
+                                                            None, Some((MediaKind::Image, path)),
+                                                        )).await;
                                                     }
                                                     Err(e) => {
                                                         let _ = event_tx.send(WaEvent::Notice(format!("Photo status failed: {e}"))).await;
@@ -5833,31 +6855,34 @@ pub fn spawn_whatsapp_worker(
                                         }
                                     }
                                 }
-                                WaCommand::PostVideoStatus { path, caption, recipients, audience } => {
+                                WaCommand::PostVideoStatus { path, caption, thumbnail, seconds, recipients, audience } => {
                                     let parsed: Vec<whatsapp_rust::prelude::Jid> = recipients
                                         .iter()
                                         .filter_map(|s| s.parse::<whatsapp_rust::prelude::Jid>().ok())
                                         .collect();
                                     if parsed.is_empty() {
                                         let _ = event_tx.send(WaEvent::Notice("No contacts available to receive status update.".to_string())).await;
-                                    } else if let Ok(bytes) = std::fs::read(&path) {
+                                    } else {
                                         let priv_setting = match audience {
                                             StatusAudience::Contacts => StatusPrivacySetting::Contacts,
                                             StatusAudience::AllowList => StatusPrivacySetting::AllowList,
                                             StatusAudience::DenyList => StatusPrivacySetting::DenyList,
                                         };
-                                        match client.upload(bytes, MediaType::Video, UploadOptions::default()).await {
+                                        match upload_file(&client, &path, MediaType::Video).await {
                                             Ok(uploaded) => {
                                                 match client.status().send_video(
                                                     uploaded,
-                                                    Vec::new(),
-                                                    0,
+                                                    thumbnail,
+                                                    seconds,
                                                     caption.as_deref(),
                                                     &parsed,
                                                     StatusSendOptions::default().with_privacy(priv_setting),
                                                 ).await {
-                                                    Ok(_) => {
-                                                        let _ = event_tx.send(WaEvent::Notice("Video status published to your contacts.".to_string())).await;
+                                                    Ok(sent) => {
+                                                        let _ = event_tx.send(published_status(
+                                                            sent.message_id.as_str(), &parsed, caption.unwrap_or_default(),
+                                                            None, Some((MediaKind::Video, path)),
+                                                        )).await;
                                                     }
                                                     Err(e) => {
                                                         let _ = event_tx.send(WaEvent::Notice(format!("Video status failed: {e}"))).await;
@@ -5877,14 +6902,18 @@ pub fn spawn_whatsapp_worker(
                                         .collect();
                                     if let Ok(mid) = whatsapp_rust::MessageId::new(message_id.as_str()) {
                                         match client.status().revoke(mid, &parsed, StatusSendOptions::default()).await {
-                                            Ok(_) => { let _ = event_tx.send(WaEvent::Notice("Status update deleted.".to_string())).await; }
+                                            Ok(_) => { let _ = event_tx.send(WaEvent::StatusRevoked(message_id)).await; }
                                             Err(e) => { let _ = event_tx.send(WaEvent::Notice(format!("Status delete failed: {e}"))).await; }
                                         }
                                     }
                                 }
                                 WaCommand::SetUserStatusMute { jid, muted } => {
                                     if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
-                                        let _ = client.chat_actions().set_user_status_mute(&target, muted).await;
+                                        let event = match client.chat_actions().set_user_status_mute(&target, muted).await {
+                                            Ok(_) => WaEvent::UserStatusMutedSynced { user_jid: jid, muted },
+                                            Err(e) => WaEvent::Notice(format!("Could not change status mute: {e}")),
+                                        };
+                                        let _ = event_tx.send(event).await;
                                     }
                                 }
                                 WaCommand::CheckPhoneOnWhatsApp { phone } => {
@@ -5902,6 +6931,8 @@ pub fn spawn_whatsapp_worker(
                                                     registered,
                                                     jid,
                                                 }).await;
+                                            } else {
+                                                let _ = tx_bg.send(WaEvent::Notice("Phone lookup failed. Try again.".into())).await;
                                             }
                                         });
                                     }
@@ -6688,20 +7719,41 @@ pub fn spawn_whatsapp_worker(
                                     drop(client);
                                     return;
                                 }
-                                WaCommand::MarkChatReadSelfOnly { chat_jid, message_ids } => {
+                                WaCommand::VisibleReads { chat_jid, batch, complete, self_only } => {
                                     if let Ok(target) = chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>() {
-                                        if !message_ids.is_empty() {
-                                            let refs: Vec<&str> = message_ids.iter().map(String::as_str).collect();
-                                            let _ = client
-                                                .mark_as_read_with_visibility(
-                                                    &target,
-                                                    None,
-                                                    &refs,
-                                                    ReceiptVisibility::SelfOnly,
-                                                )
-                                                .await;
+                                        let visibility = if self_only { ReceiptVisibility::SelfOnly }
+                                            else { ReceiptVisibility::AccountPrivacy };
+                                        let mut by_sender: HashMap<&str, Vec<&str>> = HashMap::new();
+                                        for (id, _, sender) in &batch {
+                                            let actor = if chat_jid.as_str().ends_with("@g.us") || chat_jid.as_str() == "status@broadcast" {
+                                                sender.as_str()
+                                            } else { "" };
+                                            by_sender.entry(actor).or_default().push(id.as_str());
                                         }
-                                        let _ = client.chat_actions().mark_chat_as_read(&target, true, None).await;
+                                        let mut failed = false;
+                                        for (actor, ids) in by_sender {
+                                            let sender = actor.parse::<whatsapp_rust::prelude::Jid>().ok();
+                                            for chunk in ids.chunks(256) {
+                                                let mut sent = false;
+                                                for attempt in 0..3 {
+                                                    if attempt > 0 {
+                                                        tokio::time::sleep(std::time::Duration::from_millis(300 * attempt)).await;
+                                                    }
+                                                    if client.mark_as_read_with_visibility(&target, sender.as_ref(), chunk, visibility).await.is_ok() {
+                                                        sent = true;
+                                                        break;
+                                                    }
+                                                }
+                                                failed |= !sent;
+                                            }
+                                        }
+                                        if complete && let Some((_, ts, _)) = batch.last() {
+                                            let range = whatsapp_rust::message_range(*ts, None, std::iter::empty());
+                                            failed |= client.chat_actions().mark_chat_as_read(&target, true, Some(range)).await.is_err();
+                                        }
+                                        if failed {
+                                            let _ = event_tx.send(WaEvent::Notice("Read locally; device synchronization incomplete.".into())).await;
+                                        }
                                     }
                                 }
                                 WaCommand::PostAudioStatus { path, recipients, audience } => {
@@ -6713,13 +7765,13 @@ pub fn spawn_whatsapp_worker(
                                         let _ = event_tx
                                             .send(WaEvent::Notice("No contacts available to receive voice status.".to_string()))
                                             .await;
-                                    } else if let Ok(bytes) = std::fs::read(&path) {
+                                    } else {
                                         let priv_setting = match audience {
                                             StatusAudience::Contacts => StatusPrivacySetting::Contacts,
                                             StatusAudience::AllowList => StatusPrivacySetting::AllowList,
                                             StatusAudience::DenyList => StatusPrivacySetting::DenyList,
                                         };
-                                        match client.upload(bytes, MediaType::Audio, UploadOptions::default()).await {
+                                        match upload_file(&client, &path, MediaType::Audio).await {
                                             Ok(uploaded) => {
                                                 let msg = audio_message(
                                                     uploaded,
@@ -6736,10 +7788,11 @@ pub fn spawn_whatsapp_worker(
                                                     )
                                                     .await
                                                 {
-                                                    Ok(_) => {
-                                                        let _ = event_tx
-                                                            .send(WaEvent::Notice("Voice status published to your contacts.".to_string()))
-                                                            .await;
+                                                    Ok(sent) => {
+                                                        let _ = event_tx.send(published_status(
+                                                            sent.message_id.as_str(), &parsed, String::new(),
+                                                            None, Some((MediaKind::Audio, path)),
+                                                        )).await;
                                                     }
                                                     Err(e) => {
                                                         let _ = event_tx
@@ -6756,19 +7809,18 @@ pub fn spawn_whatsapp_worker(
                                         }
                                     }
                                 }
-                                WaCommand::LikeStatus { status_id, sender_jid } => {
-                                    if let Ok(status_chat) = "status@broadcast".parse::<whatsapp_rust::prelude::Jid>() {
+                                WaCommand::LikeStatus { status_id, sender_jid, liked } => {
+                                    if let Ok(target) = "status@broadcast".parse::<whatsapp_rust::prelude::Jid>() {
                                         let mut key = wa::MessageKey::default();
                                         key.remote_jid = Some("status@broadcast".to_string());
                                         key.from_me = Some(false);
-                                        key.id = Some(status_id);
-                                        if !sender_jid.trim().is_empty() {
-                                            key.participant = Some(sender_jid);
-                                        }
-                                        match client.send_reaction_raw(status_chat, key, "💚").await {
+                                        key.id = Some(status_id.clone());
+                                        key.participant = Some(sender_jid);
+                                        let reaction = if liked { "\u{2764}\u{fe0f}" } else { "" };
+                                        match client.send_reaction_raw(target, key, reaction).await {
                                             Ok(_) => {
                                                 let _ = event_tx
-                                                    .send(WaEvent::Notice("Liked status update.".to_string()))
+                                                    .send(WaEvent::StatusLiked { id: status_id, liked })
                                                     .await;
                                             }
                                             Err(e) => {
@@ -7038,25 +8090,9 @@ pub fn spawn_whatsapp_worker(
                                         url: if url.trim().is_empty() { None } else { Some(url.clone()) },
                                     };
                                     // Attempt WhatsApp Business catalog MEX mutation; keep local catalog updated either way.
-                                    let req = MexRequest::new_raw(
-                                        MexDoc {
-                                            name: "WAWebBizCatalogProductAdd",
-                                            id: "7189362224495479",
-                                        },
-                                        &["input"],
-                                        serde_json::json!({
-                                            "input": {
-                                                "name": name,
-                                                "description": description,
-                                                "price": price_text,
-                                                "currency": cur_code,
-                                                "url": url,
-                                            }
-                                        }),
-                                    );
-                                    let synced = tokio::time::timeout(Duration::from_secs(3), client.mex().execute(req))
-                                        .await
-                                        .is_ok_and(|r| r.is_ok());
+                                    // Note: whatsapp-rust currently exposes read-only catalog MEX ops (`query_catalog`,
+                                    // `query_catalog_product`, `query_product_collections`). We persist locally and report
+                                    // honestly instead of firing unverified doc IDs.
                                     let _ = event_tx
                                         .send(WaEvent::CatalogProductMutated {
                                             product: Some(item),
@@ -7064,23 +8100,13 @@ pub fn spawn_whatsapp_worker(
                                         })
                                         .await;
                                     let _ = event_tx
-                                        .send(WaEvent::Notice(if synced {
-                                            "Catalog product saved & synced.".to_string()
-                                        } else {
-                                            "Catalog product saved locally (server catalog write requires Business primary phone or updated MEX doc ID).".to_string()
-                                        }))
+                                        .send(WaEvent::Notice(
+                                            "Catalog item saved locally (WhatsApp Business catalog writes require primary Business app / upstream catalog-write spec)."
+                                                .to_string(),
+                                        ))
                                         .await;
                                 }
                                 WaCommand::DeleteBusinessCatalogProduct { product_id } => {
-                                    let req = MexRequest::new_raw(
-                                        MexDoc {
-                                            name: "WAWebBizCatalogProductDelete",
-                                            id: "7189362224495480",
-                                        },
-                                        &["input"],
-                                        serde_json::json!({ "input": { "product_id": product_id } }),
-                                    );
-                                    let _ = tokio::time::timeout(Duration::from_secs(3), client.mex().execute(req)).await;
                                     let _ = event_tx
                                         .send(WaEvent::CatalogProductMutated {
                                             product: None,
@@ -7088,7 +8114,10 @@ pub fn spawn_whatsapp_worker(
                                         })
                                         .await;
                                     let _ = event_tx
-                                        .send(WaEvent::Notice("Catalog product removed.".to_string()))
+                                        .send(WaEvent::Notice(
+                                            "Catalog item removed locally (server catalog deletion requires primary Business app)."
+                                                .to_string(),
+                                        ))
                                         .await;
                                 }
                                 WaCommand::TranscribeVoiceNote { message_id, path, whisper_cli } => {
@@ -7245,30 +8274,6 @@ pub fn spawn_whatsapp_worker(
                                         }
                                     }
                                 }
-                                WaCommand::SetGroupHistory { jid, enabled } => {
-                                    if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
-                                        match client.groups().set_group_history(target, enabled).await {
-                                            Ok(_) => {
-                                                let _ = event_tx.send(WaEvent::Notice(if enabled { "Group history sharing enabled." } else { "Group history sharing disabled." }.to_string())).await;
-                                            }
-                                            Err(e) => {
-                                                let _ = event_tx.send(WaEvent::Notice(format!("Group history update failed: {e}"))).await;
-                                            }
-                                        }
-                                    }
-                                }
-                                WaCommand::UpdateGroupMemberLabel { jid, label } => {
-                                    if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
-                                        match client.groups().update_member_label(target, label).await {
-                                            Ok(_) => {
-                                                let _ = event_tx.send(WaEvent::Notice("Member label updated.".to_string())).await;
-                                            }
-                                            Err(e) => {
-                                                let _ = event_tx.send(WaEvent::Notice(format!("Member label failed: {e}"))).await;
-                                            }
-                                        }
-                                    }
-                                }
                                 WaCommand::ReportGroupMessagesToAdmins { jid, message_ids } => {
                                     if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
                                         match client.groups().report_messages_to_admins(target, &message_ids).await {
@@ -7277,71 +8282,6 @@ pub fn spawn_whatsapp_worker(
                                             }
                                             Err(e) => {
                                                 let _ = event_tx.send(WaEvent::Notice(format!("Admin report failed: {e}"))).await;
-                                            }
-                                        }
-                                    }
-                                }
-                                WaCommand::SetGroupPicture { jid, jpeg } => {
-                                    if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
-                                        match client.groups().set_profile_picture(target, jpeg).await {
-                                            Ok(_) => {
-                                                let _ = event_tx.send(WaEvent::Notice("Group photo updated.".to_string())).await;
-                                            }
-                                            Err(e) => {
-                                                let _ = event_tx.send(WaEvent::Notice(format!("Group photo failed: {e}"))).await;
-                                            }
-                                        }
-                                    }
-                                }
-                                WaCommand::RemoveGroupPicture { jid } => {
-                                    if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
-                                        match client.groups().remove_profile_picture(target).await {
-                                            Ok(_) => {
-                                                let _ = event_tx.send(WaEvent::Notice("Group photo removed.".to_string())).await;
-                                            }
-                                            Err(e) => {
-                                                let _ = event_tx.send(WaEvent::Notice(format!("Remove group photo failed: {e}"))).await;
-                                            }
-                                        }
-                                    }
-                                }
-                                WaCommand::SetGroupLimitSharing { jid, enabled } => {
-                                    if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
-                                        match client.groups().set_limit_sharing(&target, enabled).await {
-                                            Ok(_) => {
-                                                let _ = event_tx.send(WaEvent::Notice(if enabled { "Advanced chat privacy enabled." } else { "Advanced chat privacy disabled." }.to_string())).await;
-                                            }
-                                            Err(e) => {
-                                                let _ = event_tx.send(WaEvent::Notice(format!("Limit sharing failed: {e}"))).await;
-                                            }
-                                        }
-                                    }
-                                }
-                                WaCommand::SetGroupMemberAddMode { jid, admins_only } => {
-                                    if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
-                                        let mode = if admins_only {
-                                            MemberAddMode::AdminAdd
-                                        } else {
-                                            MemberAddMode::AllMemberAdd
-                                        };
-                                        match client.groups().set_member_add_mode(target, mode).await {
-                                            Ok(_) => {
-                                                let _ = event_tx.send(WaEvent::Notice("Member add mode updated.".to_string())).await;
-                                            }
-                                            Err(e) => {
-                                                let _ = event_tx.send(WaEvent::Notice(format!("Member add mode failed: {e}"))).await;
-                                            }
-                                        }
-                                    }
-                                }
-                                WaCommand::SetGroupNoFrequentlyForwarded { jid, restrict } => {
-                                    if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
-                                        match client.groups().set_no_frequently_forwarded(target, restrict).await {
-                                            Ok(_) => {
-                                                let _ = event_tx.send(WaEvent::Notice("Frequently-forwarded restriction updated.".to_string())).await;
-                                            }
-                                            Err(e) => {
-                                                let _ = event_tx.send(WaEvent::Notice(format!("Forward restriction failed: {e}"))).await;
                                             }
                                         }
                                     }
@@ -7450,8 +8390,11 @@ pub fn spawn_whatsapp_worker(
                                 WaCommand::SaveContact { jid, full_name } => {
                                     if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
                                         let first = full_name.split_whitespace().next().map(ToString::to_string);
-                                        match client.chat_actions().save_contact(&target, Some(full_name), first, true).await {
+                                        match client.chat_actions().save_contact(&target, Some(full_name.clone()), first, true).await {
                                             Ok(_) => {
+                                                let key = formatting::strip_jid_user(&jid).to_owned();
+                                                let phone = if jid.ends_with("@s.whatsapp.net") { key.clone() } else { String::new() };
+                                                let _ = event_tx.send(WaEvent::SavedContactsDiscovered(vec![(key, phone, full_name)])).await;
                                                 let _ = event_tx.send(WaEvent::Notice("Contact saved to WhatsApp.".to_string())).await;
                                             }
                                             Err(e) => {
@@ -7485,110 +8428,61 @@ pub fn spawn_whatsapp_worker(
                                         }
                                     }
                                 }
-                                WaCommand::FetchAvatar { jid } => {
-                                    if let Ok(parsed) = jid.parse::<whatsapp_rust::prelude::Jid>() {
-                                        let is_group = jid.ends_with("@g.us");
-                                        let client_bg = Arc::clone(&client);
-                                        let tx_bg = event_tx.clone();
-                                        let jid_key = jid.clone();
-                                        tokio::spawn(async move {
-                                            let target = if is_group {
-                                                ProfilePictureTarget::Group(&parsed)
-                                            } else {
-                                                ProfilePictureTarget::Contact(&parsed)
-                                            };
-                                            if let Ok(lookup) = client_bg
-                                                .pictures()
-                                                .lookup(ProfilePictureRequest::new(
-                                                    target,
-                                                    ProfilePictureType::Preview,
-                                                ))
-                                                .await
-                                            {
-                                                if let Some(pic) = lookup.into_found() {
-                                                    if let Ok(resp) = client_bg
-                                                        .http_client()
-                                                        .execute(HttpRequest::get(pic.url))
-                                                        .await
-                                                    {
-                                                        let _ = tx_bg
-                                                            .send(WaEvent::AvatarLoaded {
-                                                                jid: jid_key,
-                                                                bytes: resp.body,
-                                                            })
-                                                            .await;
-                                                    }
-                                                }
-                                            }
-                                        });
-                                    }
-                                }
-                                WaCommand::FetchAvatarsBatch { jids } => {
+                                command @ (WaCommand::FetchAvatar { .. } | WaCommand::FetchAvatarsBatch { .. }) => {
+                                    let jids = match command {
+                                        WaCommand::FetchAvatar{jid} => vec![(jid, false)],
+                                        WaCommand::FetchAvatarsBatch{jids} => jids,
+                                        _ => unreachable!(),
+                                    };
                                     let client_bg = Arc::clone(&client);
                                     let tx_bg = event_tx.clone();
+                                    let slots=Arc::clone(&avatar_slots);
                                     tokio::spawn(async move {
-                                        for jid in jids.into_iter().take(40) {
-                                            if let Ok(parsed) = jid.parse::<whatsapp_rust::prelude::Jid>() {
-                                                let is_group = jid.ends_with("@g.us");
-                                                // Resolve @lid -> @s.whatsapp.net before picture lookup so group member & status avatars always load.
-                                                let mut lookup_jid = parsed.clone();
-                                                let mut alt_pn_jid: Option<String> = None;
-                                                if !is_group && parsed.is_lid() {
-                                                    if let Ok(Some(entry)) = client_bg.get_lid_pn_entry(&parsed).await {
-                                                        let pn_s = entry.phone_number.to_string();
-                                                        let pn_full = format!("{pn_s}@s.whatsapp.net");
-                                                        if let Ok(p_pn) = pn_full.parse::<whatsapp_rust::prelude::Jid>() {
-                                                            lookup_jid = p_pn;
-                                                            alt_pn_jid = Some(pn_full);
-                                                        }
-                                                        let _ = tx_bg
-                                                            .send(WaEvent::ContactsDiscovered(vec![(
-                                                                entry.lid.to_string(),
-                                                                pn_s,
-                                                                String::new(),
-                                                            )]))
-                                                            .await;
+                                        let Ok(_permit)=slots.acquire_owned().await else {return;};
+
+                                        use crate::runtime::AvatarFailure;
+                                        use whatsapp_rust::ProfilePictureLookup;
+                                        for (jid, community) in jids {
+                                            let fetch = async {
+                                                let mut parsed = jid.parse::<whatsapp_rust::prelude::Jid>()
+                                                    .map_err(|_| AvatarFailure::Missing)?;
+                                                if parsed.is_lid() && let Ok(Some(entry)) = client_bg.get_lid_pn_entry(&parsed).await {
+                                                    let pn = entry.phone_number.to_string();
+                                                    if let Ok(mapped) = format!("{pn}@s.whatsapp.net").parse() {
+                                                        parsed = mapped;
                                                     }
+                                                    let _ = tx_bg.send(WaEvent::ContactsDiscovered(vec![(entry.lid.to_string(), pn, String::new())])).await;
                                                 }
-                                                let target = if is_group {
-                                                    ProfilePictureTarget::Group(&lookup_jid)
+                                                let target = if community {
+                                                    ProfilePictureTarget::Community(&parsed)
+                                                } else if jid.ends_with("@g.us") {
+                                                    ProfilePictureTarget::Group(&parsed)
                                                 } else {
-                                                    ProfilePictureTarget::Contact(&lookup_jid)
+                                                    ProfilePictureTarget::Contact(&parsed)
                                                 };
-                                                if let Ok(lookup) = client_bg
-                                                    .pictures()
-                                                    .lookup(ProfilePictureRequest::new(
-                                                        target,
-                                                        ProfilePictureType::Preview,
-                                                    ))
-                                                    .await
-                                                {
-                                                    if let Some(pic) = lookup.into_found() {
-                                                        if let Ok(resp) = client_bg
-                                                            .http_client()
-                                                            .execute(HttpRequest::get(pic.url))
-                                                            .await
-                                                        {
-                                                            if resp.status_code == 200 && !resp.body.is_empty() {
-                                                                if let Some(pn_full) = alt_pn_jid {
-                                                                    let _ = tx_bg
-                                                                        .send(WaEvent::AvatarLoaded {
-                                                                            jid: pn_full,
-                                                                            bytes: resp.body.clone(),
-                                                                        })
-                                                                        .await;
-                                                                }
-                                                                let _ = tx_bg
-                                                                    .send(WaEvent::AvatarLoaded {
-                                                                        jid,
-                                                                        bytes: resp.body,
-                                                                    })
-                                                                    .await;
-                                                            }
-                                                        }
-                                                    }
+                                                let lookup = client_bg.pictures().lookup(ProfilePictureRequest::new(
+                                                    target, ProfilePictureType::Preview,
+                                                )).await;
+                                                let picture = match lookup {
+                                                    Ok(ProfilePictureLookup::Found(pic)) => pic,
+                                                    Ok(ProfilePictureLookup::NotFound) => return Err(AvatarFailure::Missing),
+                                                    Ok(ProfilePictureLookup::NotAuthorized) => return Err(AvatarFailure::Restricted),
+                                                    _ => return Err(AvatarFailure::Temporary),
+                                                };
+                                                let response = client_bg.http_client().execute(HttpRequest::get(picture.url))
+                                                    .await.map_err(|_| AvatarFailure::Temporary)?;
+                                                if response.status_code != 200 || response.body.is_empty() || response.body.len() > 2 * 1024 * 1024 {
+                                                    return Err(AvatarFailure::Temporary);
                                                 }
-                                            }
+                                                Ok(response.body)
+                                            };
+                                            let result = tokio::time::timeout(Duration::from_secs(15), fetch)
+                                                .await.unwrap_or(Err(AvatarFailure::Temporary));
+                                            let event = match result {
+                                                Ok(bytes) => WaEvent::AvatarLoaded { jid, bytes },
+                                                Err(reason) => WaEvent::AvatarUnavailable { jid, reason },
+                                            };
+                                            if tx_bg.send(event).await.is_err() { break; }
                                         }
                                     });
                                 }
@@ -7601,7 +8495,10 @@ pub fn spawn_whatsapp_worker(
                                     if let Ok(parsed) = target_str.parse::<whatsapp_rust::prelude::Jid>() {
                                         let client_bg = Arc::clone(&client);
                                         let tx_bg = event_tx.clone();
+                                        let slots=Arc::clone(&network_slots);
                                         tokio::spawn(async move {
+                                            let Ok(_permit)=slots.acquire_owned().await else {return;};
+
                                             if let Ok(Some(entry)) = client_bg.get_lid_pn_entry(&parsed).await {
                                                 let _ = tx_bg
                                                     .send(WaEvent::ContactsDiscovered(vec![(
@@ -7884,8 +8781,13 @@ pub fn spawn_whatsapp_worker(
                                     let mut val = wa::SyncActionValue::default();
                                     val.timestamp = Some(now_unix_secs() * 1000);
                                     val.sticker_action = MessageField::some(st);
-                                    if let Err(e) = client.send_app_state_action(&schemas::FAVORITE_STICKER, &[&filehash], &val).await {
-                                        let _ = event_tx.send(WaEvent::Notice(format!("Favorite sticker sync failed: {e}"))).await;
+                                    for attempt in 0..3 {
+                                        if client.send_app_state_action(&schemas::FAVORITE_STICKER, &[&filehash], &val).await.is_ok() { break; }
+                                        if attempt == 2 {
+                                            let _ = event_tx.send(WaEvent::Notice("Favorite saved locally; WhatsApp sync failed.".into())).await;
+                                        } else {
+                                            tokio::time::sleep(std::time::Duration::from_millis(400 * (attempt + 1))).await;
+                                        }
                                     }
                                 }
                                 WaCommand::SetProtectIpInCalls { enabled } => {
@@ -8173,11 +9075,8 @@ pub fn spawn_whatsapp_worker(
                                     }
                                 }
                                 WaCommand::PostChannelImage { jid, path, caption } => {
-                                    if let (Ok(target), Ok(bytes)) = (
-                                        jid.parse::<whatsapp_rust::prelude::Jid>(),
-                                        std::fs::read(&path),
-                                    ) {
-                                        match client.upload(bytes, MediaType::Image, UploadOptions::default()).await {
+                                    if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
+                                        match upload_file(&client, &path, MediaType::Image).await {
                                             Ok(uploaded) => {
                                                 let mut opts = ImageOptions::default();
                                                 if let Some(cap) = caption.filter(|s| !s.trim().is_empty()) {
@@ -8637,10 +9536,14 @@ pub fn spawn_whatsapp_worker(
                                             Ok(pack) => {
                                                 let _ = std::fs::create_dir_all(&stickers_dir);
                                                 let mut paths = Vec::new();
-                                                for (idx, item) in pack.stickers.iter().take(12).enumerate() {
-                                                    if let Ok(bytes) = client_bg.download(item as &dyn Downloadable, Default::default()).await {
-                                                        let p = stickers_dir.join(format!("pack_{pack_id}_{idx}.webp"));
-                                                        if std::fs::write(&p, &bytes).is_ok() {
+                                                for item in &pack.stickers {
+                                                    let download = client_bg.download(item as &dyn Downloadable, Default::default());
+                                                    if let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(20), download).await
+                                                        && crate::sticker::metadata(&bytes).is_some()
+                                                    {
+                                                        let hash = crate::sticker::filehash(&bytes);
+                                                        let p = stickers_dir.join(sticker_cache_filename(&hash));
+                                                        if p.is_file() || std::fs::write(&p, &bytes).is_ok() {
                                                             paths.push(p);
                                                         }
                                                     }
@@ -8715,8 +9618,13 @@ pub fn spawn_whatsapp_worker(
                                                 .add_participants_with_history(target, &members, &members, &history)
                                                 .await
                                             {
-                                                Ok(_) => {
-                                                    let _ = event_tx.send(WaEvent::Notice("Added member(s) with recent group history.".to_string())).await;
+                                                Ok(result) => {
+                                                    let message = if matches!(result.history_share, whatsapp_rust::GroupHistoryShareOutcome::Shared { .. }) {
+                                                        "Members added with recent group history."
+                                                    } else {
+                                                        "Members added. WhatsApp did not confirm history sharing."
+                                                    };
+                                                    let _ = event_tx.send(settings::participant_notice(&result.participants, message)).await;
                                                 }
                                                 Err(e) => {
                                                     let _ = event_tx.send(WaEvent::Notice(format!("Add with history failed: {e}"))).await;
@@ -8793,13 +9701,53 @@ pub fn spawn_whatsapp_worker(
                                     }
                                 }
                                 WaCommand::SetKeepChatsArchived(keep_archived) => {
-                                    let mut ua = wa::sync_action_value::UnarchiveChatsSetting::default();
-                                    ua.unarchive_chats = Some(!keep_archived);
-                                    let mut val = wa::SyncActionValue::default();
-                                    val.timestamp = Some(now_unix_secs() * 1000);
-                                    val.unarchive_chats_setting = MessageField::some(ua);
-                                    if let Err(e) = client.send_app_state_action(&schemas::UNARCHIVE_CHATS_SETTING, &[], &val).await {
-                                        let _ = event_tx.send(WaEvent::Notice(format!("Archive setting sync failed: {e}"))).await;
+                                    match client.app_state_settings().set_keep_chats_archived(keep_archived).await {
+                                        Ok(_) => {
+                                            let _ = event_tx
+                                                .send(WaEvent::KeepChatsArchivedSynced(keep_archived))
+                                                .await;
+                                            let _ = event_tx
+                                                .send(WaEvent::Notice(if keep_archived {
+                                                    "Keep chats archived enabled and synced.".to_string()
+                                                } else {
+                                                    "Keep chats archived disabled and synced.".to_string()
+                                                }))
+                                                .await;
+                                        }
+                                        Err(e) => {
+                                            let _ = event_tx
+                                                .send(WaEvent::Notice(format!("Archive setting sync failed: {e}")))
+                                                .await;
+                                        }
+                                    }
+                                }
+                                WaCommand::RotateSignedPreKey => {
+                                    match client.rotate_signed_pre_key().await {
+                                        Ok(()) => {
+                                            let _ = event_tx
+                                                .send(WaEvent::Notice("Signal signed pre-key rotated and uploaded to server.".to_string()))
+                                                .await;
+                                        }
+                                        Err(e) => {
+                                            let _ = event_tx
+                                                .send(WaEvent::Error(format!("Signed pre-key rotation failed: {e}")))
+                                                .await;
+                                        }
+                                    }
+                                }
+                                WaCommand::SetPresenceUnavailable => {
+                                    match client.presence().set_unavailable().await {
+                                        Ok(()) => {
+                                            let _ = event_tx.send(WaEvent::Notice("Presence set to Unavailable (offline).".to_string())).await;
+                                        }
+                                        Err(e) => {
+                                            let _ = event_tx.send(WaEvent::Error(format!("Presence update failed: {e}"))).await;
+                                        }
+                                    }
+                                }
+                                WaCommand::UnsubscribePresence { jid } => {
+                                    if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
+                                        let _ = client.presence().unsubscribe(&target).await;
                                     }
                                 }
                                 WaCommand::ReorderLabels(sorted_ids) => {
@@ -9271,12 +10219,853 @@ pub fn spawn_whatsapp_worker(
                                         let _ = event_tx.send(WaEvent::Notice(format!("Passkey confirmation failed: {e}"))).await;
                                     }
                                 }
+                                WaCommand::SyncParticipatingGroups => {
+                                    let client_bg = Arc::clone(&client);
+                                    let tx_bg = event_tx.clone();
+                                    tokio::spawn(async move {
+                                        if let Ok(overviews) = client_bg.groups().list_participating().await {
+                                            let titles: Vec<(String, String)> = overviews
+                                                .into_iter()
+                                                .filter_map(|ov| {
+                                                    let subj = ov.subject?.trim().to_string();
+                                                    (!subj.is_empty()).then(|| (ov.id.to_string(), subj))
+                                                })
+                                                .collect();
+                                            if !titles.is_empty() {
+                                                let _ = tx_bg.send(WaEvent::GroupTitlesResolved(titles)).await;
+                                            }
+                                        }
+                                    });
+                                }
+                                WaCommand::DownloadStatusMedia { status_id, kind, mime_type } => {
+                                    let entry = media_proto_cache.read().ok().and_then(|g| g.get(&status_id).cloned());
+                                    let client_bg = Arc::clone(&client);
+                                    let tx = event_tx.clone();
+                                    let dir = media_dir.clone();
+                                    let slots = network_slots.clone();
+                                    tokio::spawn(async move {
+                                        let attempt = async {
+                                            let entry = entry?;
+                                            let _permit = slots.acquire_owned().await.ok()?;
+                                            let bytes = download_base_media(&client_bg, &entry.base, kind, &dir).await.ok()?;
+                                            let ext = media_cache::ext_from_mime_or_name(mime_type.as_deref(), None);
+                                            let id = status_id.clone();
+                                            tokio::task::spawn_blocking(move || {
+                                                media_cache::persist_media_file(&dir, &id, kind, &ext, bytes).ok().map(|m| m.0)
+                                            }).await.ok().flatten()
+                                        };
+                                        let event = match tokio::time::timeout(Duration::from_secs(75), attempt).await {
+                                            Ok(Some(local_path)) => WaEvent::StatusMediaDownloaded { status_id, local_path },
+                                            _ => WaEvent::StatusMediaFailed { status_id },
+                                        };
+                                        let _ = tx.send(event).await;
+                                    });
+                                }
+                                WaCommand::ReplyToStatus { sender_jid, status_id, status_preview, reply_text } => {
+                                    if let Ok(target) = sender_jid.parse::<whatsapp_rust::prelude::Jid>() {
+                                        let mut ctx_info = wa::ContextInfo::default();
+                                        ctx_info.stanza_id = Some(status_id);
+                                        ctx_info.participant = Some(sender_jid.clone());
+                                        ctx_info.remote_jid = Some("status@broadcast".to_string());
+                                        let mut quoted = wa::Message::default();
+                                        quoted.conversation = Some(status_preview);
+                                        ctx_info.quoted_message = MessageField::some(quoted);
+                                        let mut ext = wa::message::ExtendedTextMessage::default();
+                                        ext.text = Some(reply_text);
+                                        ext.context_info = MessageField::some(ctx_info);
+                                        let mut msg = wa::Message::default();
+                                        msg.extended_text_message = MessageField::some(ext);
+                                        match client.send_message(target, msg).await {
+                                            Ok(_) => {
+                                                let _ = event_tx.send(WaEvent::Notice("Status reply sent.".into())).await;
+                                            }
+                                            Err(e) => {
+                                                let _ = event_tx.send(WaEvent::Notice(format!("Status reply failed: {e}"))).await;
+                                            }
+                                        }
+                                    }
+                                }
+                                WaCommand::CancelGroupJoinRequests { jid, member_jids } => {
+                                    if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
+                                        let parsed: Vec<whatsapp_rust::prelude::Jid> =
+                                            member_jids.iter().filter_map(|s| s.parse().ok()).collect();
+                                        if !parsed.is_empty() {
+                                            let _ = client.groups().cancel_membership_requests(&target, &parsed).await;
+                                        }
+                                    }
+                                }
+                                WaCommand::RevokeGroupRequestCode { jid, member_jid } => {
+                                    let event = match (jid.parse::<whatsapp_rust::prelude::Jid>(), member_jid.parse()) {
+                                        (Ok(target), Ok(member)) => match client.groups().revoke_request_code(&target, &[member]).await {
+                                            Ok(items) => settings::participant_notice(&items, "Invitation revoked."),
+                                            Err(err) => WaEvent::Error(format!("Could not revoke invitation: {err}")),
+                                        },
+                                        _ => WaEvent::Error("Invalid group or phone number.".into()),
+                                    };
+                                    let _ = event_tx.send(event).await;
+                                }
+                                WaCommand::RemoveGroupParticipantsIncludingLinked { jid, member_jids } => {
+                                    if let Ok(target) = jid.parse::<whatsapp_rust::prelude::Jid>() {
+                                        let parsed: Vec<whatsapp_rust::prelude::Jid> =
+                                            member_jids.iter().filter_map(|s| s.parse().ok()).collect();
+                                        if !parsed.is_empty() {
+                                            let event = match client.groups().remove_participants_including_linked_groups(&target, &parsed).await {
+                                                Ok(items) => settings::participant_notice(&items, "Member removed from the group and linked groups."),
+                                                Err(err) => WaEvent::Error(format!("Could not remove member: {err}")),
+                                            };
+                                            let _ = event_tx.send(event).await;
+                                        }
+                                    }
+                                }
+                                WaCommand::TransferCommunityOwnership { community_jid, new_owner_jid } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::transfer_community_ownership::NAME,
+                                            id: mex_operations::transfer_community_ownership::DOC_ID,
+                                        },
+                                        mex_operations::transfer_community_ownership::VARIABLE_KEYS,
+                                        serde_json::json!({
+                                            "input": {
+                                                "group_jid": community_jid,
+                                                "new_owner_jid": new_owner_jid,
+                                            }
+                                        }),
+                                    );
+                                    match client.mex().execute(req).await {
+                                        Ok(_) => { let _ = event_tx.send(WaEvent::Notice("Community ownership transferred.".into())).await; }
+                                        Err(e) => { let _ = event_tx.send(WaEvent::Notice(format!("Ownership transfer failed: {e}"))).await; }
+                                    }
+                                }
+                                WaCommand::FetchCommunitySubgroupSuggestions { community_jid } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::fetch_subgroup_suggestions::NAME,
+                                            id: mex_operations::fetch_subgroup_suggestions::DOC_ID,
+                                        },
+                                        mex_operations::fetch_subgroup_suggestions::VARIABLE_KEYS,
+                                        serde_json::json!({ "input": { "group_jid": community_jid } }),
+                                    );
+                                    match client.mex().execute(req).await {
+                                        Ok(resp) => {
+                                            let count = resp.data.as_ref().and_then(|d| d.to_string().matches("id").count().into()).unwrap_or(0);
+                                            let _ = event_tx.send(WaEvent::Notice(format!("Loaded subgroup suggestions ({count} entries)."))).await;
+                                        }
+                                        Err(e) => { let _ = event_tx.send(WaEvent::Notice(format!("Subgroup suggestions failed: {e}"))).await; }
+                                    }
+                                }
+                                WaCommand::CreateSharableEvent { name, description, location, start_ts } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::sharable_event_create::NAME,
+                                            id: mex_operations::sharable_event_create::DOC_ID,
+                                        },
+                                        mex_operations::sharable_event_create::VARIABLE_KEYS,
+                                        serde_json::json!({
+                                            "input": {
+                                                "name": name,
+                                                "description": description,
+                                                "location": location,
+                                                "start_time": start_ts,
+                                            }
+                                        }),
+                                    );
+                                    let invite_url = client
+                                        .mex()
+                                        .execute(req)
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.data)
+                                        .and_then(|d| {
+                                            d.pointer("/xwa2_sharable_event_create/invite_url")
+                                                .and_then(|v| v.as_str())
+                                                .map(ToString::to_string)
+                                        });
+                                    let ev = SharableEventItem {
+                                        id: format!("ev_{}", now_unix_secs()),
+                                        name,
+                                        description,
+                                        location,
+                                        start_ts,
+                                        invite_url,
+                                        guest_count: 1,
+                                    };
+                                    let _ = event_tx.send(WaEvent::SharableEventsLoaded(vec![ev])).await;
+                                }
+                                WaCommand::ListSharableEvents => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::sharable_event_list::NAME,
+                                            id: mex_operations::sharable_event_list::DOC_ID,
+                                        },
+                                        mex_operations::sharable_event_list::VARIABLE_KEYS,
+                                        serde_json::json!({}),
+                                    );
+                                    if let Ok(resp) = client.mex().execute(req).await {
+                                        let mut out = Vec::new();
+                                        if let Some(arr) = resp.data.as_ref().and_then(|d| {
+                                            d.pointer("/xwa2_sharable_event_list/events").and_then(|v| v.as_array())
+                                        }) {
+                                            for item in arr {
+                                                out.push(SharableEventItem {
+                                                    id: item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    name: item.get("name").and_then(|v| v.as_str()).unwrap_or("Event").to_string(),
+                                                    description: item.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    location: item.get("location").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    start_ts: item.get("start_time").and_then(|v| v.as_i64()).unwrap_or(0),
+                                                    invite_url: item.get("invite_url").and_then(|v| v.as_str()).map(ToString::to_string),
+                                                    guest_count: item.get("guest_count").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                                                });
+                                            }
+                                        }
+                                        let _ = event_tx.send(WaEvent::SharableEventsLoaded(out)).await;
+                                    }
+                                }
+                                WaCommand::DeleteSharableEvent { event_id } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::sharable_event_delete::NAME,
+                                            id: mex_operations::sharable_event_delete::DOC_ID,
+                                        },
+                                        mex_operations::sharable_event_delete::VARIABLE_KEYS,
+                                        serde_json::json!({ "input": { "event_id": event_id } }),
+                                    );
+                                    let _ = client.mex().execute(req).await;
+                                    let _ = event_tx.send(WaEvent::Notice("Sharable event deleted.".into())).await;
+                                }
+                                WaCommand::FetchChannelCategories => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::fetch_newsletter_directory_categories_preview::NAME,
+                                            id: mex_operations::fetch_newsletter_directory_categories_preview::DOC_ID,
+                                        },
+                                        mex_operations::fetch_newsletter_directory_categories_preview::VARIABLE_KEYS,
+                                        serde_json::json!({ "input": { "limit": 6 } }),
+                                    );
+                                    if let Ok(resp) = client.mex().execute(req).await {
+                                        let mut cats = Vec::new();
+                                        if let Some(arr) = resp.data.as_ref().and_then(|d| {
+                                            d.pointer("/xwa2_newsletters_directory_categories_preview/categories")
+                                                .and_then(|v| v.as_array())
+                                        }) {
+                                            for c in arr {
+                                                let cname = c.get("name").and_then(|v| v.as_str()).unwrap_or("Featured").to_string();
+                                                let mut chs = Vec::new();
+                                                if let Some(list) = c.get("newsletters").and_then(|v| v.as_array()) {
+                                                    for n in list {
+                                                        chs.push(DirectoryChannelItem {
+                                                            jid: n.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                            name: n.pointer("/thread_metadata/name/text").and_then(|v| v.as_str()).unwrap_or("Channel").to_string(),
+                                                            description: n.pointer("/thread_metadata/description/text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                            subscribers: n.pointer("/thread_metadata/subscribers_count").and_then(|v| v.as_u64()).unwrap_or(0),
+                                                            verified: n.pointer("/thread_metadata/verification").and_then(|v| v.as_str()) == Some("VERIFIED"),
+                                                            invite_code: n.pointer("/thread_metadata/invite").and_then(|v| v.as_str()).map(ToString::to_string),
+                                                        });
+                                                    }
+                                                }
+                                                cats.push(ChannelCategoryPreview { category: cname, channels: chs });
+                                            }
+                                        }
+                                        let _ = event_tx.send(WaEvent::ChannelCategoriesLoaded(cats)).await;
+                                    }
+                                }
+                                WaCommand::FetchSimilarChannels { jid } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::fetch_similar_newsletters::NAME,
+                                            id: mex_operations::fetch_similar_newsletters::DOC_ID,
+                                        },
+                                        mex_operations::fetch_similar_newsletters::VARIABLE_KEYS,
+                                        serde_json::json!({ "input": { "newsletter_id": jid, "limit": 10 } }),
+                                    );
+                                    if let Ok(resp) = client.mex().execute(req).await {
+                                        let mut out = Vec::new();
+                                        if let Some(arr) = resp.data.as_ref().and_then(|d| {
+                                            d.pointer("/xwa2_newsletters_similar/result").and_then(|v| v.as_array())
+                                        }) {
+                                            for n in arr {
+                                                out.push(DirectoryChannelItem {
+                                                    jid: n.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    name: n.pointer("/thread_metadata/name/text").and_then(|v| v.as_str()).unwrap_or("Channel").to_string(),
+                                                    description: n.pointer("/thread_metadata/description/text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    subscribers: n.pointer("/thread_metadata/subscribers_count").and_then(|v| v.as_u64()).unwrap_or(0),
+                                                    verified: n.pointer("/thread_metadata/verification").and_then(|v| v.as_str()) == Some("VERIFIED"),
+                                                    invite_code: n.pointer("/thread_metadata/invite").and_then(|v| v.as_str()).map(ToString::to_string),
+                                                });
+                                            }
+                                        }
+                                        let _ = event_tx.send(WaEvent::DirectoryChannelsLoaded(out)).await;
+                                    }
+                                }
+                                WaCommand::FetchChannelPendingInvites { jid } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::fetch_newsletter_pending_invites::NAME,
+                                            id: mex_operations::fetch_newsletter_pending_invites::DOC_ID,
+                                        },
+                                        mex_operations::fetch_newsletter_pending_invites::VARIABLE_KEYS,
+                                        serde_json::json!({ "newsletter_id": jid }),
+                                    );
+                                    let _ = client.mex().execute(req).await;
+                                }
+                                WaCommand::RevokeChannelAdminInvite { jid, user_jid } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::revoke_newsletter_admin_invite::NAME,
+                                            id: mex_operations::revoke_newsletter_admin_invite::DOC_ID,
+                                        },
+                                        mex_operations::revoke_newsletter_admin_invite::VARIABLE_KEYS,
+                                        serde_json::json!({ "newsletter_id": jid, "user_id": user_jid }),
+                                    );
+                                    let _ = client.mex().execute(req).await;
+                                    let _ = event_tx.send(WaEvent::Notice("Channel admin invite revoked.".into())).await;
+                                }
+                                WaCommand::UpdateChannelAdminProfile { jid, display_name } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::update_newsletter_admin_profile::NAME,
+                                            id: mex_operations::update_newsletter_admin_profile::DOC_ID,
+                                        },
+                                        mex_operations::update_newsletter_admin_profile::VARIABLE_KEYS,
+                                        serde_json::json!({ "newsletter_id": jid, "display_name": display_name }),
+                                    );
+                                    let _ = client.mex().execute(req).await;
+                                    let _ = event_tx.send(WaEvent::Notice("Channel admin profile updated.".into())).await;
+                                }
+                                WaCommand::FetchChannelEnforcements { jid } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::fetch_newsletter_enforcements::NAME,
+                                            id: mex_operations::fetch_newsletter_enforcements::DOC_ID,
+                                        },
+                                        mex_operations::fetch_newsletter_enforcements::VARIABLE_KEYS,
+                                        serde_json::json!({ "newsletter_id": jid }),
+                                    );
+                                    let mut items = Vec::new();
+                                    if let Ok(resp) = client.mex().execute(req).await {
+                                        if let Some(arr) = resp.data.as_ref().and_then(|d| {
+                                            d.pointer("/xwa2_newsletter_enforcements/enforcements").and_then(|v| v.as_array())
+                                        }) {
+                                            for e in arr {
+                                                items.push(ChannelEnforcementItem {
+                                                    id: e.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    reason: e.get("violation_category").and_then(|v| v.as_str()).unwrap_or("Policy").to_string(),
+                                                    state: e.get("enforcement_state").and_then(|v| v.as_str()).unwrap_or("Active").to_string(),
+                                                    ts: e.get("creation_time").and_then(|v| v.as_i64()).unwrap_or(0),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    let _ = event_tx.send(WaEvent::ChannelEnforcementsLoaded { jid, items }).await;
+                                }
+                                WaCommand::FetchBotProfiles { persona_ids } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::fetch_bot_profiles_gql::NAME,
+                                            id: mex_operations::fetch_bot_profiles_gql::DOC_ID,
+                                        },
+                                        mex_operations::fetch_bot_profiles_gql::VARIABLE_KEYS,
+                                        serde_json::json!({ "persona_ids": persona_ids }),
+                                    );
+                                    if let Ok(resp) = client.mex().execute(req).await {
+                                        let mut out = Vec::new();
+                                        if let Some(arr) = resp.data.as_ref().and_then(|d| {
+                                            d.pointer("/xfb_bot_profiles").and_then(|v| v.as_array())
+                                        }) {
+                                            for b in arr {
+                                                out.push(BotProfileDetail {
+                                                    jid: b.get("jid").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    persona_id: b.get("persona_id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    name: b.get("name").and_then(|v| v.as_str()).unwrap_or("AI Assistant").to_string(),
+                                                    tagline: b.get("tagline").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    description: b.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    category: b.get("category").and_then(|v| v.as_str()).unwrap_or("AI").to_string(),
+                                                    prompts: b.get("prompts").and_then(|v| v.as_array())
+                                                        .map(|a| a.iter().filter_map(|v| v.as_str().map(ToString::to_string)).collect())
+                                                        .unwrap_or_default(),
+                                                });
+                                            }
+                                        }
+                                        let _ = event_tx.send(WaEvent::BotProfilesLoaded(out)).await;
+                                    }
+                                }
+                                WaCommand::SetUsernameKey { pin } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::set_username_key::NAME,
+                                            id: mex_operations::set_username_key::DOC_ID,
+                                        },
+                                        mex_operations::set_username_key::VARIABLE_KEYS,
+                                        serde_json::json!({ "key": pin }),
+                                    );
+                                    match client.mex().execute(req).await {
+                                        Ok(_) => { let _ = event_tx.send(WaEvent::Notice("Username PIN updated.".into())).await; }
+                                        Err(e) => { let _ = event_tx.send(WaEvent::Notice(format!("Username PIN failed: {e}"))).await; }
+                                    }
+                                }
+                                WaCommand::FetchPhoneNumberSharing => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::fetch_phone_number_sharing_settings::NAME,
+                                            id: mex_operations::fetch_phone_number_sharing_settings::DOC_ID,
+                                        },
+                                        mex_operations::fetch_phone_number_sharing_settings::VARIABLE_KEYS,
+                                        serde_json::json!({}),
+                                    );
+                                    if let Ok(_) = client.mex().execute(req).await {
+                                        let _ = event_tx.send(WaEvent::Notice("Phone number sharing settings refreshed.".into())).await;
+                                    }
+                                }
+                                WaCommand::AssignChatToAgent { chat_jid, agent_id, agent_name } => {
+                                    let mut action = wa::sync_action_value::ChatAssignmentAction::default();
+                                    action.device_agent_id = (!agent_id.is_empty()).then_some(agent_id.clone());
+                                    let mut val = wa::SyncActionValue::default();
+                                    val.timestamp = Some(now_unix_secs() * 1000);
+                                    val.chat_assignment = MessageField::some(action);
+                                    match client
+                                        .send_app_state_action(&schemas::CHAT_ASSIGNMENT, &[&chat_jid], &val)
+                                        .await
+                                    {
+                                        Ok(()) => {
+                                            if !agent_id.is_empty() {
+                                                let mut opened_act =
+                                                    wa::sync_action_value::ChatAssignmentOpenedStatusAction::default();
+                                                opened_act.chat_opened = Some(false);
+                                                let mut opened_val = wa::SyncActionValue::default();
+                                                opened_val.timestamp = Some(now_unix_secs() * 1000);
+                                                opened_val.chat_assignment_opened_status =
+                                                    MessageField::some(opened_act);
+                                                let _ = client
+                                                    .send_app_state_action(
+                                                        &schemas::CHAT_ASSIGNMENT_OPENED_STATUS,
+                                                        &[&chat_jid, &agent_id],
+                                                        &opened_val,
+                                                    )
+                                                    .await;
+                                            }
+                                            let _ = event_tx
+                                                .send(WaEvent::ChatAssignmentSynced(ChatAssignmentItem {
+                                                    chat_jid,
+                                                    agent_id,
+                                                    agent_name,
+                                                    opened: false,
+                                                }))
+                                                .await;
+                                            let _ = event_tx
+                                                .send(WaEvent::Notice("Chat assignment synced to WhatsApp App State.".into()))
+                                                .await;
+                                        }
+                                        Err(e) => {
+                                            let _ = event_tx
+                                                .send(WaEvent::Error(format!("Chat assignment sync failed: {e}")))
+                                                .await;
+                                        }
+                                    }
+                                }
+                                WaCommand::SetChatAssignmentOpened { chat_jid, agent_id, opened } => {
+                                    let mut opened_act =
+                                        wa::sync_action_value::ChatAssignmentOpenedStatusAction::default();
+                                    opened_act.chat_opened = Some(opened);
+                                    let mut opened_val = wa::SyncActionValue::default();
+                                    opened_val.timestamp = Some(now_unix_secs() * 1000);
+                                    opened_val.chat_assignment_opened_status =
+                                        MessageField::some(opened_act);
+                                    match client
+                                        .send_app_state_action(
+                                            &schemas::CHAT_ASSIGNMENT_OPENED_STATUS,
+                                            &[&chat_jid, &agent_id],
+                                            &opened_val,
+                                        )
+                                        .await
+                                    {
+                                        Ok(()) => {
+                                            let _ = event_tx
+                                                .send(WaEvent::ChatAssignmentSynced(ChatAssignmentItem {
+                                                    chat_jid,
+                                                    agent_id,
+                                                    agent_name: String::new(),
+                                                    opened,
+                                                }))
+                                                .await;
+                                        }
+                                        Err(e) => {
+                                            let _ = event_tx
+                                                .send(WaEvent::Error(format!("Assignment opened-status sync failed: {e}")))
+                                                .await;
+                                        }
+                                    }
+                                }
+                                WaCommand::FetchTeamInvitations => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::team_link_list_invitations::NAME,
+                                            id: mex_operations::team_link_list_invitations::DOC_ID,
+                                        },
+                                        mex_operations::team_link_list_invitations::VARIABLE_KEYS,
+                                        serde_json::json!({}),
+                                    );
+                                    let mut out = Vec::new();
+                                    if let Ok(resp) = client.mex().execute(req).await {
+                                        if let Some(arr) = resp.data.as_ref().and_then(|d| {
+                                            d.pointer("/xwa2_team_link_invitations").and_then(|v| v.as_array())
+                                        }) {
+                                            for item in arr {
+                                                out.push(TeamInviteItem {
+                                                    id: item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    email_or_phone: item.get("recipient").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    role: item.get("role").and_then(|v| v.as_str()).unwrap_or("Agent").to_string(),
+                                                    status: item.get("status").and_then(|v| v.as_str()).unwrap_or("Pending").to_string(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    let _ = event_tx.send(WaEvent::TeamInvitesLoaded(out)).await;
+                                }
+                                WaCommand::CreateTeamInvitation { email_or_phone, role } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::team_link_create_invitation::NAME,
+                                            id: mex_operations::team_link_create_invitation::DOC_ID,
+                                        },
+                                        mex_operations::team_link_create_invitation::VARIABLE_KEYS,
+                                        serde_json::json!({ "recipient": email_or_phone, "role": role }),
+                                    );
+                                    let _ = client.mex().execute(req).await;
+                                    let _ = event_tx.send(WaEvent::Notice("Team invitation sent.".into())).await;
+                                }
+                                WaCommand::RemoveTeamInvitation { invite_id } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::team_link_remove_invitation::NAME,
+                                            id: mex_operations::team_link_remove_invitation::DOC_ID,
+                                        },
+                                        mex_operations::team_link_remove_invitation::VARIABLE_KEYS,
+                                        serde_json::json!({ "invitation_id": invite_id }),
+                                    );
+                                    let _ = client.mex().execute(req).await;
+                                    let _ = event_tx.send(WaEvent::Notice("Team invitation removed.".into())).await;
+                                }
+                                WaCommand::FetchCrmCustomers => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::contact_manager_customer_profiles::NAME,
+                                            id: mex_operations::contact_manager_customer_profiles::DOC_ID,
+                                        },
+                                        mex_operations::contact_manager_customer_profiles::VARIABLE_KEYS,
+                                        serde_json::json!({}),
+                                    );
+                                    if let Ok(resp) = client.mex().execute(req).await {
+                                        let mut out = Vec::new();
+                                        if let Some(arr) = resp.data.as_ref().and_then(|d| {
+                                            d.pointer("/xwa2_contact_manager_customer_profiles/profiles").and_then(|v| v.as_array())
+                                        }) {
+                                            for item in arr {
+                                                out.push(CrmCustomerProfile {
+                                                    jid: item.get("jid").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    name: item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    phone: item.get("phone").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    email: item.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    notes: item.get("notes").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    outcome_status: item.get("outcome").and_then(|v| v.as_str()).unwrap_or("Open").to_string(),
+                                                    custom_fields: Vec::new(),
+                                                });
+                                            }
+                                        }
+                                        let _ = event_tx.send(WaEvent::CrmCustomersLoaded(out)).await;
+                                    }
+                                }
+                                WaCommand::UpsertCrmCustomer(profile) => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::contact_manager_customer_profile_upsert::NAME,
+                                            id: mex_operations::contact_manager_customer_profile_upsert::DOC_ID,
+                                        },
+                                        mex_operations::contact_manager_customer_profile_upsert::VARIABLE_KEYS,
+                                        serde_json::json!({
+                                            "input": {
+                                                "jid": profile.jid,
+                                                "name": profile.name,
+                                                "email": profile.email,
+                                                "notes": profile.notes,
+                                            }
+                                        }),
+                                    );
+                                    let _ = client.mex().execute(req).await;
+                                    let _ = event_tx.send(WaEvent::CrmCustomersLoaded(vec![profile])).await;
+                                }
+                                WaCommand::DeleteCrmCustomer { jid } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::contact_manager_customer_profile_delete::NAME,
+                                            id: mex_operations::contact_manager_customer_profile_delete::DOC_ID,
+                                        },
+                                        mex_operations::contact_manager_customer_profile_delete::VARIABLE_KEYS,
+                                        serde_json::json!({ "jid": jid }),
+                                    );
+                                    let _ = client.mex().execute(req).await;
+                                    let _ = event_tx.send(WaEvent::Notice("CRM customer removed.".into())).await;
+                                }
+                                WaCommand::CreateCrmCustomField { field_name } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::customer_manager_customer_profile_custom_field_create::NAME,
+                                            id: mex_operations::customer_manager_customer_profile_custom_field_create::DOC_ID,
+                                        },
+                                        mex_operations::customer_manager_customer_profile_custom_field_create::VARIABLE_KEYS,
+                                        serde_json::json!({ "name": field_name }),
+                                    );
+                                    let _ = client.mex().execute(req).await;
+                                    let _ = event_tx.send(WaEvent::Notice("CRM custom field saved.".into())).await;
+                                }
+                                WaCommand::FetchSmartComposerReply { chat_jid, last_message } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::use_wa_web_smart_composer_coach_suggested_reply::NAME,
+                                            id: mex_operations::use_wa_web_smart_composer_coach_suggested_reply::DOC_ID,
+                                        },
+                                        mex_operations::use_wa_web_smart_composer_coach_suggested_reply::VARIABLE_KEYS,
+                                        serde_json::json!({ "chat_jid": chat_jid, "message": last_message }),
+                                    );
+                                    let mut out = Vec::new();
+                                    if let Ok(resp) = client.mex().execute(req).await {
+                                        if let Some(arr) = resp.data.as_ref().and_then(|d| {
+                                            d.pointer("/xwa2_smart_composer_suggested_replies").and_then(|v| v.as_array())
+                                        }) {
+                                            for s in arr {
+                                                if let Some(txt) = s.get("text").and_then(|v| v.as_str()) {
+                                                    out.push(SmartReplySuggestion {
+                                                        text: txt.to_string(),
+                                                        tone: s.get("tone").and_then(|v| v.as_str()).unwrap_or("Helpful").to_string(),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let _ = event_tx.send(WaEvent::SmartRepliesLoaded(out)).await;
+                                }
+                                WaCommand::FetchBusinessCustomUrl { business_jid } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::biz_get_custom_url_user_graphql::NAME,
+                                            id: mex_operations::biz_get_custom_url_user_graphql::DOC_ID,
+                                        },
+                                        mex_operations::biz_get_custom_url_user_graphql::VARIABLE_KEYS,
+                                        serde_json::json!({ "jid": business_jid }),
+                                    );
+                                    if let Ok(resp) = client.mex().execute(req).await {
+                                        let url = resp
+                                            .data
+                                            .as_ref()
+                                            .and_then(|d| d.pointer("/xwa2_biz_custom_url/path").and_then(|v| v.as_str()))
+                                            .unwrap_or("")
+                                            .to_string();
+                                        let _ = event_tx.send(WaEvent::BusinessCustomUrlLoaded(url)).await;
+                                    }
+                                }
+                                WaCommand::SetBusinessMerchantCompliance { entity_name, entity_type } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::biz_set_merchant_compliance::NAME,
+                                            id: mex_operations::biz_set_merchant_compliance::DOC_ID,
+                                        },
+                                        mex_operations::biz_set_merchant_compliance::VARIABLE_KEYS,
+                                        serde_json::json!({
+                                            "input": {
+                                                "entity_name": entity_name,
+                                                "entity_type": entity_type,
+                                            }
+                                        }),
+                                    );
+                                    match client.mex().execute(req).await {
+                                        Ok(_) => { let _ = event_tx.send(WaEvent::Notice("Business compliance updated.".into())).await; }
+                                        Err(e) => { let _ = event_tx.send(WaEvent::Notice(format!("Compliance update failed: {e}"))).await; }
+                                    }
+                                }
+                                WaCommand::FetchBusinessPriceTiers => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::biz_get_price_tiers::NAME,
+                                            id: mex_operations::biz_get_price_tiers::DOC_ID,
+                                        },
+                                        mex_operations::biz_get_price_tiers::VARIABLE_KEYS,
+                                        serde_json::json!({}),
+                                    );
+                                    let mut tiers = Vec::new();
+                                    if let Ok(resp) = client.mex().execute(req).await {
+                                        if let Some(arr) = resp.data.as_ref().and_then(|d| d.as_array()) {
+                                            for v in arr {
+                                                if let Some(s) = v.as_str() {
+                                                    tiers.push(s.to_string());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let _ = event_tx.send(WaEvent::BusinessPriceTiersLoaded(tiers)).await;
+                                }
+                                WaCommand::FetchCtwaAdPages => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::get_fb_account_pages::NAME,
+                                            id: mex_operations::get_fb_account_pages::DOC_ID,
+                                        },
+                                        mex_operations::get_fb_account_pages::VARIABLE_KEYS,
+                                        serde_json::json!({}),
+                                    );
+                                    let mut pages = Vec::new();
+                                    if let Ok(resp) = client.mex().execute(req).await {
+                                        if let Some(arr) = resp.data.as_ref().and_then(|d| {
+                                            d.pointer("/xwa2_fb_account_pages/pages").and_then(|v| v.as_array())
+                                        }) {
+                                            for p in arr {
+                                                pages.push(CtwaAdPageItem {
+                                                    page_id: p.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    name: p.get("name").and_then(|v| v.as_str()).unwrap_or("Page").to_string(),
+                                                    account_type: p.get("account_type").and_then(|v| v.as_str()).unwrap_or("Facebook Page").to_string(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    let _ = event_tx.send(WaEvent::CtwaAdPagesLoaded(pages)).await;
+                                }
+                                WaCommand::FetchCtwaEstimatedReach { budget_cents, duration_days, currency } => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::use_wa_web_estimated_daily_reach::NAME,
+                                            id: mex_operations::use_wa_web_estimated_daily_reach::DOC_ID,
+                                        },
+                                        mex_operations::use_wa_web_estimated_daily_reach::VARIABLE_KEYS,
+                                        serde_json::json!({
+                                            "budget": budget_cents,
+                                            "duration_days": duration_days,
+                                            "currency": currency,
+                                        }),
+                                    );
+                                    let est = match client.mex().execute(req).await {
+                                        Ok(resp) => {
+                                            let min_v = resp.data.as_ref().and_then(|d| d.pointer("/xwa2_estimated_daily_reach/min").and_then(|v| v.as_u64())).unwrap_or(0);
+                                            let max_v = resp.data.as_ref().and_then(|d| d.pointer("/xwa2_estimated_daily_reach/max").and_then(|v| v.as_u64())).unwrap_or(0);
+                                            CtwaReachEstimate {
+                                                daily_min: min_v,
+                                                daily_max: max_v,
+                                                summary: format!("Estimated {min_v}–{max_v} people reached/day ({currency})"),
+                                            }
+                                        }
+                                        Err(e) => CtwaReachEstimate {
+                                            daily_min: 0,
+                                            daily_max: 0,
+                                            summary: format!("Reach query unavailable: {e}"),
+                                        },
+                                    };
+                                    let _ = event_tx.send(WaEvent::CtwaReachLoaded(est)).await;
+                                }
+                                WaCommand::CreateCtwaAdsIdentity => {
+                                    let req = MexRequest::new_raw(
+                                        MexDoc {
+                                            name: mex_operations::create_whats_app_ads_identity::NAME,
+                                            id: mex_operations::create_whats_app_ads_identity::DOC_ID,
+                                        },
+                                        mex_operations::create_whats_app_ads_identity::VARIABLE_KEYS,
+                                        serde_json::json!({}),
+                                    );
+                                    let _ = client.mex().execute(req).await;
+                                    let _ = event_tx.send(WaEvent::Notice("WhatsApp Ads identity initialized.".into())).await;
+                                }
+                                WaCommand::LaunchMarketingCampaign { name, message, recipients } => {
+                                    let client_bg = Arc::clone(&client);
+                                    let tx_bg = event_tx.clone();
+                                    tokio::spawn(async move {
+                                        let req = MexRequest::new_raw(
+                                            MexDoc {
+                                                name: mex_operations::create_marketing_campaign_action::NAME,
+                                                id: mex_operations::create_marketing_campaign_action::DOC_ID,
+                                            },
+                                            mex_operations::create_marketing_campaign_action::VARIABLE_KEYS,
+                                            serde_json::json!({ "name": name, "message": message }),
+                                        );
+                                        let _ = client_bg.mex().execute(req).await;
+                                        let total = recipients.len();
+                                        let mut delivered = 0usize;
+                                        for (idx, r) in recipients.into_iter().enumerate() {
+                                            if idx > 0 {
+                                                tokio::time::sleep(Duration::from_millis(120)).await;
+                                            }
+                                            if let Ok(target) = r.as_str().parse::<whatsapp_rust::prelude::Jid>() {
+                                                if client_bg.send_message(target, wa::Message::text(&message)).await.is_ok() {
+                                                    delivered += 1;
+                                                }
+                                            }
+                                        }
+                                        let _ = tx_bg
+                                            .send(WaEvent::BroadcastCampaignCompleted(BroadcastCampaignItem {
+                                                id: format!("camp_{}", now_unix_secs()),
+                                                name,
+                                                message,
+                                                recipient_count: total,
+                                                delivered_count: delivered,
+                                                ts: now_unix_secs(),
+                                            }))
+                                            .await;
+                                    });
+                                }
+                                WaCommand::SendLiveLocation { local_id, chat_jid, latitude, longitude, caption, duration_secs } => {
+                                    if let Ok(target) = chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>() {
+                                        let mut live = wa::message::LiveLocationMessage::default();
+                                        live.degrees_latitude = Some(latitude);
+                                        live.degrees_longitude = Some(longitude);
+                                        live.caption = caption;
+                                        live.sequence_number = Some(1);
+                                        live.time_offset = Some(duration_secs);
+                                        let mut msg = wa::Message::default();
+                                        msg.live_location_message = MessageField::some(live);
+                                        if let Ok(res) = client.send_message(target, msg).await {
+                                            let _ = event_tx
+                                                .send(WaEvent::MessageSentId {
+                                                    local_id,
+                                                    server_id: MessageId::new(res.message_id.to_string()),
+                                                    chat_jid,
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                }
+                                WaCommand::SendInteractiveReply { local_id, chat_jid, kind, selected_id, display_text } => {
+                                    if let Ok(target) = chat_jid.as_str().parse::<whatsapp_rust::prelude::Jid>() {
+                                        let mut msg = wa::Message::default();
+                                        match kind {
+                                            InteractiveReplyKind::QuickReplyButton => {
+                                                let mut br = wa::message::ButtonsResponseMessage::default();
+                                                br.selected_button_id = Some(selected_id);
+                                                msg.buttons_response_message = MessageField::some(br);
+                                            }
+                                            InteractiveReplyKind::ListSelection => {
+                                                let mut lr = wa::message::ListResponseMessage::default();
+                                                lr.title = Some(display_text);
+                                                let mut single = wa::message::list_response_message::SingleSelectReply::default();
+                                                single.selected_row_id = Some(selected_id);
+                                                lr.single_select_reply = MessageField::some(single);
+                                                msg.list_response_message = MessageField::some(lr);
+                                            }
+                                            InteractiveReplyKind::FlowSubmission => {
+                                                msg.conversation = Some(display_text);
+                                            }
+                                        }
+                                        if let Ok(res) = client.send_message(target, msg).await {
+                                            let _ = event_tx
+                                                .send(WaEvent::MessageSentId {
+                                                    local_id,
+                                                    server_id: MessageId::new(res.message_id.to_string()),
+                                                    chat_jid,
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
                 drop(client);
+                if let Some(task)=channel_task.take(){task.abort();}
                 if should_wipe_session {
                     wipe_session_files(&session_db_path);
                 }
@@ -9310,7 +11099,9 @@ async fn send_with_ephemeral(
 /// `Reaction`, `GroupUpdated`, `AudioCodecSwitched`, `Closed`) and polls `handle.media_stats()`.
 fn spawn_call_monitor(
     handle: Arc<whatsapp_rust::voip::CallHandle>,
-    active_slot: Arc<tokio::sync::Mutex<Option<(Arc<whatsapp_rust::voip::CallHandle>, ActiveCallState)>>>,
+    active_slot: Arc<
+        tokio::sync::Mutex<Option<(Arc<whatsapp_rust::voip::CallHandle>, ActiveCallState)>>,
+    >,
     tx: mpsc::Sender<WaEvent>,
     keyframe_flag: Arc<AtomicBool>,
     pending_video_upgrade: Arc<tokio::sync::Mutex<Option<whatsapp_rust::voip::VideoUpgradeToken>>>,
@@ -9343,15 +11134,13 @@ fn spawn_call_monitor(
                     }
                     CallEvent::WaitingRoomUpdated(wr) => {
                         st.approval_required = wr.enabled;
-                        st.waiting_users = wr.users.into_iter().map(|u| u.jid.to_string()).collect();
+                        st.waiting_users =
+                            wr.users.into_iter().map(|u| u.jid.to_string()).collect();
                     }
                     CallEvent::GroupUpdated(upd) => {
                         st.participants_count = upd.participants.len().max(1);
-                        st.participants = upd
-                            .participants
-                            .iter()
-                            .map(|p| p.jid.to_string())
-                            .collect();
+                        st.participants =
+                            upd.participants.iter().map(|p| p.jid.to_string()).collect();
                     }
                     CallEvent::HandRaised { raised, .. } => {
                         st.peer_hand_raised = raised;
@@ -9477,7 +11266,9 @@ fn spawn_call_monitor(
             }
             let snapshot = st.clone();
             drop(guard);
-            let _ = tx_stats.send(WaEvent::ActiveCallUpdated(Some(snapshot))).await;
+            let _ = tx_stats
+                .send(WaEvent::ActiveCallUpdated(Some(snapshot)))
+                .await;
         }
     });
 
@@ -9489,7 +11280,10 @@ fn spawn_call_monitor(
         stop_end.store(true, Ordering::Relaxed);
         *upg_end.lock().await = None;
         let mut guard = active_slot.lock().await;
-        if guard.as_ref().is_some_and(|(h, _)| h.call_id() == wait_h.call_id()) {
+        if guard
+            .as_ref()
+            .is_some_and(|(h, _)| h.call_id() == wait_h.call_id())
+        {
             *guard = None;
             let _ = tx.send(WaEvent::ActiveCallUpdated(None)).await;
         }
@@ -9534,7 +11328,11 @@ fn parse_directory_channels(data: Option<&serde_json::Value>) -> Vec<DirectoryCh
             .to_string();
         let subscribers = meta
             .and_then(|m| m.get("subscribers_count"))
-            .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| v.as_u64())
+            })
             .unwrap_or(0);
         let verified = meta
             .and_then(|m| m.get("verification"))
@@ -9705,7 +11503,10 @@ impl ExtractedProto {
             return format!("Product: {} ({})", prod.title, prod.price_display);
         }
         if let Some(ord) = &self.rich.order {
-            return format!("Order #{}: {} ({})", ord.order_id, ord.total_display, ord.item_count);
+            return format!(
+                "Order #{}: {} ({})",
+                ord.order_id, ord.total_display, ord.item_count
+            );
         }
         if let Some(gi) = &self.rich.group_invite {
             return format!("Group invite: {}", gi.group_name);
@@ -9747,11 +11548,30 @@ fn extract_context_info(ctx: Option<&wa::ContextInfo>) -> (Option<ReplyQuote>, b
             .unwrap_or_else(|| "Media message".to_string());
         ReplyQuote {
             message_id: sid.clone(),
-            sender: c.participant.clone().unwrap_or_else(|| "Contact".to_string()),
+            sender: c
+                .participant
+                .clone()
+                .unwrap_or_else(|| "Contact".to_string()),
             preview,
         }
     });
     (reply, forwarded)
+}
+
+// A linked device does not always receive an echo. Use the actual sent proto and
+// server ID, then merge any later history copy without losing the local file.
+fn acknowledged_attachment(
+    proto: &wa::Message, server_id: &str, chat: &Jid, directory: &Path, source: &Path,
+) -> Option<WaEvent> {
+    let mut sent = extract_proto_message(proto, server_id, directory)?;
+    if sent.rich.view_once { return None; }
+    sent.media.as_mut()?.local_path = Some(source.to_owned());
+    if let Some(meta) = &mut sent.rich.download_meta { meta.from_me = true; }
+    Some(WaEvent::MessageReceived {
+        id: MessageId::new(server_id), chat_jid: chat.clone(), sender: "You".into(),
+        direction: MessageDirection::Outgoing, body: sent.body, ts: now_unix_secs(),
+        media: sent.media, reply_to: sent.reply_to, forwarded: sent.forwarded, rich: sent.rich,
+    })
 }
 
 fn extract_proto_message(
@@ -9880,7 +11700,7 @@ fn extract_proto_message(
         let has_media_src = img.direct_path.as_deref().is_some_and(|s| !s.is_empty())
             || img.url.as_deref().is_some_and(|s| !s.is_empty());
         let vo_unavailable = vo_flag && !has_media_src;
-        let vo_meta = (vo_flag && has_media_src).then(|| ViewOnceDownloadMeta {
+        let vo_meta = (has_media_src || (!vo_flag && img.media_key.is_some())).then(|| ViewOnceDownloadMeta {
             direct_path: img.direct_path.clone(),
             url: img.url.clone(),
             media_key: img.media_key.clone().unwrap_or_default(),
@@ -9907,13 +11727,15 @@ fn extract_proto_message(
             rich: RichMessagePayload {
                 view_once: vo_flag,
                 view_once_unavailable: vo_unavailable,
-                view_once_meta: vo_meta,
+                download_meta: if vo_flag { None } else { vo_meta.clone() },
+                view_once_meta: if vo_flag { vo_meta } else { None },
                 ..Default::default()
             },
         });
     }
 
-    if let Some(vid) = base.video_message.as_option() {
+    if let Some(vid) = base.video_message.as_option().or_else(|| base.ptv_message.as_option()) {
+        let is_ptv = base.video_message.as_option().is_none();
         let (reply_to, forwarded) = extract_context_info(vid.context_info.as_option());
         let thumb_path = vid
             .jpeg_thumbnail
@@ -9929,7 +11751,7 @@ fn extract_proto_message(
         let has_media_src = vid.direct_path.as_deref().is_some_and(|s| !s.is_empty())
             || vid.url.as_deref().is_some_and(|s| !s.is_empty());
         let vo_unavailable = vo_flag && !has_media_src;
-        let vo_meta = (vo_flag && has_media_src).then(|| ViewOnceDownloadMeta {
+        let vo_meta = (has_media_src || (!vo_flag && vid.media_key.is_some())).then(|| ViewOnceDownloadMeta {
             direct_path: vid.direct_path.clone(),
             url: vid.url.clone(),
             media_key: vid.media_key.clone().unwrap_or_default(),
@@ -9945,7 +11767,9 @@ fn extract_proto_message(
                 kind,
                 local_path: None,
                 thumb_path,
-                file_name: Some(if kind == MediaKind::Gif {
+                file_name: Some(if is_ptv {
+                    "VideoNote.mp4".to_string()
+                } else if kind == MediaKind::Gif {
                     "Animation.mp4".to_string()
                 } else {
                     "Video.mp4".to_string()
@@ -9958,9 +11782,12 @@ fn extract_proto_message(
             reply_to,
             forwarded,
             rich: RichMessagePayload {
+                is_ptv,
+                video_duration_secs: vid.seconds.unwrap_or(0),
                 view_once: vo_flag,
                 view_once_unavailable: vo_unavailable,
-                view_once_meta: vo_meta,
+                download_meta: if vo_flag { None } else { vo_meta.clone() },
+                view_once_meta: if vo_flag { vo_meta } else { None },
                 ..Default::default()
             },
         });
@@ -9972,11 +11799,11 @@ fn extract_proto_message(
             .jpeg_thumbnail
             .as_deref()
             .and_then(|b| media_cache::persist_inline_thumbnail(media_dir, msg_id, b));
-        let file_name = doc
-            .file_name
-            .clone()
-            .or_else(|| doc.title.clone())
-            .unwrap_or_else(|| "Document".to_string());
+        let file_name = crate::formatting::document_name(
+            doc.file_name.as_deref(),
+            doc.title.as_deref(),
+            doc.mimetype.as_deref(),
+        );
         let caption = doc.caption.clone().unwrap_or_default();
         let has_media_src = doc.direct_path.as_deref().is_some_and(|s| !s.is_empty())
             || doc.url.as_deref().is_some_and(|s| !s.is_empty());
@@ -9998,6 +11825,14 @@ fn extract_proto_message(
             rich: RichMessagePayload {
                 view_once: is_view_once,
                 view_once_unavailable: vo_unavailable,
+                original_document_name: doc.file_name.as_deref().is_some_and(crate::formatting::document_label),
+                download_meta: (!is_view_once && (has_media_src || doc.media_key.is_some())).then(|| ViewOnceDownloadMeta {
+                    direct_path: doc.direct_path.clone(), url: doc.url.clone(),
+                    media_key: doc.media_key.clone().unwrap_or_default(),
+                    file_sha256: doc.file_sha256.clone().unwrap_or_default(),
+                    file_enc_sha256: doc.file_enc_sha256.clone().unwrap_or_default(),
+                    file_length: doc.file_length.unwrap_or(0), ..Default::default()
+                }),
                 doc_page_count: doc.page_count.unwrap_or(0),
                 ..Default::default()
             },
@@ -10016,7 +11851,7 @@ fn extract_proto_message(
         let has_media_src = aud.direct_path.as_deref().is_some_and(|s| !s.is_empty())
             || aud.url.as_deref().is_some_and(|s| !s.is_empty());
         let vo_unavailable = vo_flag && !has_media_src;
-        let vo_meta = (vo_flag && has_media_src).then(|| ViewOnceDownloadMeta {
+        let vo_meta = (has_media_src || (!vo_flag && aud.media_key.is_some())).then(|| ViewOnceDownloadMeta {
             direct_path: aud.direct_path.clone(),
             url: aud.url.clone(),
             media_key: aud.media_key.clone().unwrap_or_default(),
@@ -10044,7 +11879,8 @@ fn extract_proto_message(
                 is_ptt,
                 view_once: vo_flag,
                 view_once_unavailable: vo_unavailable,
-                view_once_meta: vo_meta,
+                download_meta: if vo_flag { None } else { vo_meta.clone() },
+                view_once_meta: if vo_flag { vo_meta } else { None },
                 audio_waveform: aud.waveform.clone().unwrap_or_default(),
                 audio_duration_secs: aud.seconds.unwrap_or(0),
                 ..Default::default()
@@ -10068,33 +11904,16 @@ fn extract_proto_message(
             }),
             reply_to,
             forwarded,
-            rich: RichMessagePayload::default(),
-        });
-    }
-
-    if let Some(ptv) = base.ptv_message.as_option() {
-        let (reply_to, forwarded) = extract_context_info(ptv.context_info.as_option());
-        let thumb_path = ptv
-            .jpeg_thumbnail
-            .as_deref()
-            .and_then(|b| media_cache::persist_inline_thumbnail(media_dir, msg_id, b));
-        return Some(ExtractedProto {
-            body: ptv.caption.clone().unwrap_or_default(),
-            media: Some(MediaAttachment {
-                kind: MediaKind::Video,
-                local_path: None,
-                thumb_path,
-                file_name: Some("VideoNote.mp4".to_string()),
-                mime_type: ptv.mimetype.clone().or_else(|| Some("video/mp4".to_string())),
-                file_size: ptv.file_length.unwrap_or(0),
-                width: ptv.width,
-                height: ptv.height,
-            }),
-            reply_to,
-            forwarded,
             rich: RichMessagePayload {
-                is_ptv: true,
-                video_duration_secs: ptv.seconds.unwrap_or(0),
+                view_once: is_view_once,
+                download_meta: (!is_view_once && (st.direct_path.is_some() || st.url.is_some() || st.media_key.is_some())).then(|| ViewOnceDownloadMeta {
+                    direct_path: st.direct_path.clone(),
+                    url: st.url.clone(),
+                    media_key: st.media_key.clone().unwrap_or_default(),
+                    file_sha256: st.file_sha256.clone().unwrap_or_default(),
+                    file_enc_sha256: st.file_enc_sha256.clone().unwrap_or_default(),
+                    file_length: st.file_length.unwrap_or(0), ..Default::default()
+                }),
                 ..Default::default()
             },
         });
@@ -10110,8 +11929,12 @@ fn extract_proto_message(
         let price_display = snap
             .and_then(|s| s.price_amount1000)
             .map(|amt| {
-                let cur = snap.and_then(|s| s.currency_code.clone()).unwrap_or_default();
-                format!("{cur} {:.2}", amt as f64 / 1000.0).trim().to_string()
+                let cur = snap
+                    .and_then(|s| s.currency_code.clone())
+                    .unwrap_or_default();
+                format!("{cur} {:.2}", amt as f64 / 1000.0)
+                    .trim()
+                    .to_string()
             })
             .unwrap_or_else(|| "View in Catalog".to_string());
         let thumb_path = snap
@@ -10145,7 +11968,9 @@ fn extract_proto_message(
             .total_amount1000
             .map(|amt| {
                 let cur = ord.total_currency_code.clone().unwrap_or_default();
-                format!("{cur} {:.2}", amt as f64 / 1000.0).trim().to_string()
+                format!("{cur} {:.2}", amt as f64 / 1000.0)
+                    .trim()
+                    .to_string()
             })
             .unwrap_or_else(|| "See details".to_string());
         let thumb_path = ord
@@ -10162,10 +11987,16 @@ fn extract_proto_message(
                     order_id: ord.order_id.clone().unwrap_or_default(),
                     token: ord.token.clone().unwrap_or_default(),
                     seller_jid: ord.seller_jid.clone().unwrap_or_default(),
-                    title: ord.order_title.clone().unwrap_or_else(|| "WhatsApp Order".to_string()),
+                    title: ord
+                        .order_title
+                        .clone()
+                        .unwrap_or_else(|| "WhatsApp Order".to_string()),
                     item_count: ord.item_count.unwrap_or(1),
                     total_display,
-                    status: ord.status.map(|s| format!("{s:?}")).unwrap_or_else(|| "INQUIRY".to_string()),
+                    status: ord
+                        .status
+                        .map(|s| format!("{s:?}"))
+                        .unwrap_or_else(|| "INQUIRY".to_string()),
                     thumb_path,
                 }),
                 ..Default::default()
@@ -10187,7 +12018,10 @@ fn extract_proto_message(
             rich: RichMessagePayload {
                 group_invite: Some(GroupInviteCardData {
                     group_jid: gi.group_jid.clone().unwrap_or_default(),
-                    group_name: gi.group_name.clone().unwrap_or_else(|| "Group Invite".to_string()),
+                    group_name: gi
+                        .group_name
+                        .clone()
+                        .unwrap_or_else(|| "Group Invite".to_string()),
                     invite_code: gi.invite_code.clone().unwrap_or_default(),
                     expiration: gi.invite_expiration.unwrap_or(0),
                     caption: gi.caption.clone(),
@@ -10236,7 +12070,9 @@ fn extract_proto_message(
             rich: RichMessagePayload {
                 comment: Some(CommentMeta {
                     parent_msg_id: parent_key.and_then(|k| k.id.clone()).unwrap_or_default(),
-                    parent_sender: parent_key.and_then(|k| k.participant.clone()).unwrap_or_default(),
+                    parent_sender: parent_key
+                        .and_then(|k| k.participant.clone())
+                        .unwrap_or_default(),
                     parent_preview: "Announcement reply".to_string(),
                 }),
                 ..Default::default()
@@ -10275,7 +12111,11 @@ fn extract_proto_message(
         let buttons = bm
             .buttons
             .iter()
-            .filter_map(|b| b.button_text.as_option().and_then(|t| t.display_text.clone()))
+            .filter_map(|b| {
+                b.button_text
+                    .as_option()
+                    .and_then(|t| t.display_text.clone())
+            })
             .collect();
         return Some(ExtractedProto {
             body: String::new(),
@@ -10319,10 +12159,15 @@ fn extract_proto_message(
 
     if let Some(ni) = base.newsletter_admin_invite_message.as_option() {
         let (reply_to, forwarded) = extract_context_info(ni.context_info.as_option());
-        let name = ni.newsletter_name.clone().unwrap_or_else(|| "Channel".to_string());
+        let name = ni
+            .newsletter_name
+            .clone()
+            .unwrap_or_else(|| "Channel".to_string());
         let cap = ni.caption.clone().unwrap_or_default();
         return Some(ExtractedProto {
-            body: format!("Channel admin invite: {name}\n{cap}").trim().to_string(),
+            body: format!("Channel admin invite: {name}\n{cap}")
+                .trim()
+                .to_string(),
             media: None,
             reply_to,
             forwarded,
@@ -10385,26 +12230,31 @@ fn extract_proto_message(
                 .jpeg_thumbnail
                 .as_deref()
                 .and_then(|b| media_cache::persist_inline_thumbnail(media_dir, msg_id, b));
-            let link_preview = if let Some(matched) = ext.matched_text.clone().filter(|s| !s.is_empty()) {
-                let domain = matched
-                    .strip_prefix("https://")
-                    .or_else(|| matched.strip_prefix("http://"))
-                    .unwrap_or(&matched)
-                    .split('/')
-                    .next()
-                    .unwrap_or(&matched)
-                    .trim_start_matches("www.")
-                    .to_string();
-                Some(LinkPreviewData {
-                    url: matched,
-                    domain: domain.clone(),
-                    title: ext.title.clone().filter(|s| !s.is_empty()).unwrap_or(domain),
-                    description: ext.description.clone().filter(|s| !s.is_empty()),
-                    thumb_path,
-                })
-            } else {
-                build_link_preview_from_text(t)
-            };
+            let link_preview =
+                if let Some(matched) = ext.matched_text.clone().filter(|s| !s.is_empty()) {
+                    let domain = matched
+                        .strip_prefix("https://")
+                        .or_else(|| matched.strip_prefix("http://"))
+                        .unwrap_or(&matched)
+                        .split('/')
+                        .next()
+                        .unwrap_or(&matched)
+                        .trim_start_matches("www.")
+                        .to_string();
+                    Some(LinkPreviewData {
+                        url: matched,
+                        domain: domain.clone(),
+                        title: ext
+                            .title
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(domain),
+                        description: ext.description.clone().filter(|s| !s.is_empty()),
+                        thumb_path,
+                    })
+                } else {
+                    build_link_preview_from_text(t)
+                };
             return Some(ExtractedProto {
                 body: t.to_string(),
                 media: None,
@@ -10464,60 +12314,71 @@ async fn download_base_media(
     client: &whatsapp_rust::Client,
     base: &wa::Message,
     kind: MediaKind,
-) -> Result<Vec<u8>, String> {
-    match kind {
-        MediaKind::Image => {
-            let img = base
-                .image_message
-                .as_option()
-                .ok_or_else(|| "missing image_message payload".to_string())?;
-            client
-                .download(img as &dyn Downloadable, Default::default())
-                .await
-                .map_err(|e| e.to_string())
+    directory: &Path,
+) -> Result<tempfile::NamedTempFile, String> {
+    let source: &dyn Downloadable = match kind {
+        MediaKind::Image => base.image_message.as_option().ok_or("Missing image")?,
+        MediaKind::Video | MediaKind::Gif => base.video_message.as_option()
+            .or_else(|| base.ptv_message.as_option()).ok_or("Missing video")?,
+        MediaKind::Audio => base.audio_message.as_option().ok_or("Missing audio")?,
+        MediaKind::Document => base.document_message.as_option().ok_or("Missing document")?,
+        MediaKind::Sticker => base.sticker_message.as_option().ok_or("Missing sticker")?,
+    };
+    stream_media(client, source, directory).await
+}
+
+async fn save_media_download(
+    directory: PathBuf,
+    id: String,
+    kind: MediaKind,
+    ext: String,
+    file: tempfile::NamedTempFile,
+) -> anyhow::Result<(PathBuf, Option<PathBuf>, Option<u32>, Option<u32>)> {
+    tokio::task::spawn_blocking(move || {
+        let _raster = (kind == MediaKind::Image).then(|| crate::memory::RasterPermit::for_file(file.path(), 2));
+        media_cache::persist_media_file(&directory, &id, kind, &ext, file)
+    }).await?
+}
+
+// Explicit search only. A result page uses one shared network slot; frame
+// decoding is left to the visible-cell queue on the GPUI side.
+async fn search_giphy_stickers(
+    client: &whatsapp_rust::Client,
+    query: &str,
+    configured_key: &str,
+    directory: &Path,
+    offset: usize,
+) -> Result<(Vec<PathBuf>, Option<usize>), &'static str> {
+    let key = if configured_key.trim().is_empty() || configured_key.starts_with("AIza") {
+        std::env::var("GIPHY_API_KEY").unwrap_or_default()
+    } else { configured_key.trim().to_owned() };
+    if key.is_empty() { return Err("Add a GIPHY key in Settings to search online."); }
+    let url = format!("https://api.giphy.com/v1/stickers/search?api_key={}&q={}&rating=g&limit=20&offset={offset}",
+        url_encode(&key), url_encode(query));
+    let response = client.http_client().execute(HttpRequest::get(url)).await
+        .map_err(|_| "Could not reach GIPHY.")?;
+    if response.status_code != 200 { return Err("GIPHY search unavailable. Check your key."); }
+    let json: serde_json::Value = serde_json::from_slice(&response.body).map_err(|_| "Invalid search response.")?;
+    let items = json["data"].as_array().ok_or("No search results.")?;
+    std::fs::create_dir_all(directory).map_err(|_| "Could not open sticker storage.")?;
+    let mut paths = Vec::new();
+    for item in items.iter().take(20) {
+        let Some(url) = item["images"]["fixed_height"]["webp"].as_str() else { continue; };
+        if item["images"]["fixed_height"]["webp_size"].as_str()
+            .and_then(|s| s.parse::<u64>().ok()).is_some_and(|size| size > 8 * 1024 * 1024) { continue; }
+        let Some((host, _)) = url.strip_prefix("https://").and_then(|s| s.split_once('/')) else { continue; };
+        if !host.ends_with(".giphy.com") || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+            continue;
         }
-        MediaKind::Video | MediaKind::Gif => {
-            let vid = base
-                .video_message
-                .as_option()
-                .or_else(|| base.ptv_message.as_option())
-                .ok_or_else(|| "missing video_message payload".to_string())?;
-            client
-                .download(vid as &dyn Downloadable, Default::default())
-                .await
-                .map_err(|e| e.to_string())
-        }
-        MediaKind::Document => {
-            let doc = base
-                .document_message
-                .as_option()
-                .ok_or_else(|| "missing document_message payload".to_string())?;
-            client
-                .download(doc as &dyn Downloadable, Default::default())
-                .await
-                .map_err(|e| e.to_string())
-        }
-        MediaKind::Audio => {
-            let aud = base
-                .audio_message
-                .as_option()
-                .ok_or_else(|| "missing audio_message payload".to_string())?;
-            client
-                .download(aud as &dyn Downloadable, Default::default())
-                .await
-                .map_err(|e| e.to_string())
-        }
-        MediaKind::Sticker => {
-            let st = base
-                .sticker_message
-                .as_option()
-                .ok_or_else(|| "missing sticker_message payload".to_string())?;
-            client
-                .download(st as &dyn Downloadable, Default::default())
-                .await
-                .map_err(|e| e.to_string())
-        }
+        let Ok(media) = client.http_client().execute(HttpRequest::get(url.to_owned())).await else { continue; };
+        if media.status_code != 200 || crate::sticker::metadata(&media.body).is_none() { continue; }
+        let hash = crate::sticker::filehash(&media.body);
+        let path = directory.join(sticker_cache_filename(&hash));
+        if path.is_file() || std::fs::write(&path, &media.body).is_ok() { paths.push(path); }
     }
+    let next = offset + items.len().min(20);
+    let total = json["pagination"]["total_count"].as_u64().unwrap_or_default() as usize;
+    Ok((paths, (!items.is_empty() && next < total).then_some(next)))
 }
 
 fn url_encode(input: &str) -> String {
@@ -10574,7 +12435,10 @@ fn extract_opengraph_meta(html: &str) -> (Option<String>, Option<String>) {
     let desc = extract_meta("og:description")
         .or_else(|| extract_meta("twitter:description"))
         .or_else(|| extract_meta("name=\"description\""));
-    (title.map(|s| s.chars().take(120).collect()), desc.map(|s| s.chars().take(240).collect()))
+    (
+        title.map(|s| s.chars().take(120).collect()),
+        desc.map(|s| s.chars().take(240).collect()),
+    )
 }
 
 fn html_unescape_basic(s: &str) -> String {
@@ -10620,10 +12484,12 @@ fn transcribe_voice_note_offline(path: &Path, configured_cli: &str) -> Result<St
     // Resample mono PCM16 to 16 kHz WAV in temp dir.
     let frames = decoded.samples.len();
     let target_rate = 16_000u32;
-    let out_frames = ((frames as u64 * u64::from(target_rate)) / u64::from(decoded.sample_rate)).max(1) as usize;
+    let out_frames =
+        ((frames as u64 * u64::from(target_rate)) / u64::from(decoded.sample_rate)).max(1) as usize;
     let mut pcm16: Vec<i16> = Vec::with_capacity(out_frames);
     for i in 0..out_frames {
-        let src_f = ((i as u64 * frames as u64) / out_frames as u64).min(frames.saturating_sub(1) as u64) as usize;
+        let src_f = ((i as u64 * frames as u64) / out_frames as u64)
+            .min(frames.saturating_sub(1) as u64) as usize;
         pcm16.push(decoded.samples[src_f]);
     }
     let tmp_wav = std::env::temp_dir().join(format!(

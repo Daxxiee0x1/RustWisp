@@ -1,15 +1,18 @@
+#![allow(dead_code)]
 //! Ultra-low-memory Pure-Rust ISO-BMFF MP4 H.264 demuxer + OpenH264 streaming decoder.
 //! Decodes ONE frame at a time on demand into a single reused RGBA buffer (zero multi-frame RAM retention),
 //! supporting inline chat video playback, PTV video notes, video statuses, video lightbox, and looping MP4 GIFs.
 
 use crate::audio_engine::{self, ActiveAudioPlayer};
+use crate::gpui_image;
 use anyhow::{Result, anyhow};
-use iced::widget::image;
+use gpui::RenderImage;
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct Mp4Sample {
@@ -60,10 +63,18 @@ pub fn parse_mp4_h264_track(path: &Path) -> Result<Mp4VideoTrack> {
 fn detect_non_h264_codec(moov: &[u8]) -> Option<&'static str> {
     for (kind, payload) in iter_boxes(moov) {
         if &kind == b"trak" {
-            let Some(mdia) = find_box(payload, b"mdia") else { continue; };
-            let Some(minf) = find_box(mdia, b"minf") else { continue; };
-            let Some(stbl) = find_box(minf, b"stbl") else { continue; };
-            let Some(stsd) = find_box(stbl, b"stsd") else { continue; };
+            let Some(mdia) = find_box(payload, b"mdia") else {
+                continue;
+            };
+            let Some(minf) = find_box(mdia, b"minf") else {
+                continue;
+            };
+            let Some(stbl) = find_box(minf, b"stbl") else {
+                continue;
+            };
+            let Some(stsd) = find_box(stbl, b"stsd") else {
+                continue;
+            };
             if stsd.len() >= 16 {
                 for (ck, _) in iter_boxes(&stsd[8..]) {
                     match &ck {
@@ -124,15 +135,22 @@ fn iter_boxes(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
     let mut out = Vec::new();
     let mut off = 0usize;
     while off + 8 <= data.len() {
-        let size32 = u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
+        let size32 =
+            u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
         let kind = [data[off + 4], data[off + 5], data[off + 6], data[off + 7]];
         let (box_size, hdr_len) = if size32 == 1 {
             if off + 16 > data.len() {
                 break;
             }
             let sz64 = u64::from_be_bytes([
-                data[off + 8], data[off + 9], data[off + 10], data[off + 11],
-                data[off + 12], data[off + 13], data[off + 14], data[off + 15],
+                data[off + 8],
+                data[off + 9],
+                data[off + 10],
+                data[off + 11],
+                data[off + 12],
+                data[off + 13],
+                data[off + 14],
+                data[off + 15],
             ]) as usize;
             (sz64, 16)
         } else if size32 == 0 {
@@ -189,9 +207,8 @@ fn parse_trak(trak: &[u8]) -> Option<Mp4VideoTrack> {
     let durations = find_box(stbl, b"stts")
         .map(|d| parse_stts(d, sample_sizes.len(), timescale))
         .unwrap_or_else(|| vec![33u32; sample_sizes.len()]);
-    let keyframes: std::collections::HashSet<usize> = find_box(stbl, b"stss")
-        .map(parse_stss)
-        .unwrap_or_default();
+    let keyframes: std::collections::HashSet<usize> =
+        find_box(stbl, b"stss").map(parse_stss).unwrap_or_default();
 
     let mut sample_offsets = Vec::with_capacity(sample_sizes.len());
     let mut sample_idx = 0usize;
@@ -326,7 +343,12 @@ fn parse_stsz(d: &[u8]) -> Option<Vec<u32>> {
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let off = 12 + i * 4;
-        out.push(u32::from_be_bytes([d[off], d[off + 1], d[off + 2], d[off + 3]]));
+        out.push(u32::from_be_bytes([
+            d[off],
+            d[off + 1],
+            d[off + 2],
+            d[off + 3],
+        ]));
     }
     Some(out)
 }
@@ -377,8 +399,14 @@ fn parse_co64(d: &[u8]) -> Option<Vec<u64>> {
     for i in 0..count {
         let off = 8 + i * 8;
         out.push(u64::from_be_bytes([
-            d[off], d[off + 1], d[off + 2], d[off + 3],
-            d[off + 4], d[off + 5], d[off + 6], d[off + 7],
+            d[off],
+            d[off + 1],
+            d[off + 2],
+            d[off + 3],
+            d[off + 4],
+            d[off + 5],
+            d[off + 6],
+            d[off + 7],
         ]));
     }
     Some(out)
@@ -395,7 +423,8 @@ fn parse_stts(d: &[u8], total_samples: usize, timescale: u32) -> Vec<u32> {
         if off + 8 > d.len() {
             break;
         }
-        let sample_count = u32::from_be_bytes([d[off], d[off + 1], d[off + 2], d[off + 3]]) as usize;
+        let sample_count =
+            u32::from_be_bytes([d[off], d[off + 1], d[off + 2], d[off + 3]]) as usize;
         let delta = u32::from_be_bytes([d[off + 4], d[off + 5], d[off + 6], d[off + 7]]);
         let ms = ((delta as u64 * 1000) / timescale as u64).clamp(16, 1000) as u32;
         for _ in 0..sample_count {
@@ -454,12 +483,7 @@ fn avcc_sample_to_annex_b(
     }
 }
 
-fn downscale_rgba_if_needed(
-    rgba: &[u8],
-    w: u32,
-    h: u32,
-    max_edge: u32,
-) -> (u32, u32, Vec<u8>) {
+fn downscale_rgba_if_needed(rgba: &[u8], w: u32, h: u32, max_edge: u32) -> (u32, u32, Vec<u8>) {
     if w <= max_edge && h <= max_edge {
         return (w, h, rgba.to_vec());
     }
@@ -525,10 +549,42 @@ pub struct InlineVideoPlayer {
     raw_buf: Vec<u8>,
     annex_buf: Vec<u8>,
     rgba_scratch: Vec<u8>,
-    current_handle: Option<image::Handle>,
+    current_handle: Option<Arc<RenderImage>>,
 }
 
 impl InlineVideoPlayer {
+    pub fn status_poster(path: PathBuf) -> Result<(Arc<RenderImage>, Vec<u8>, u32)> {
+        // Looping mode opens only the video stream, without seizing an audio device.
+        let mut player = Self::open("status-poster".into(), path, true, 640)?;
+        for _ in 0..12 {
+            if player.current_handle.is_some() || player.decode_next_frame() {
+                break;
+            }
+        }
+        let frame = player
+            .current_handle
+            .take()
+            .ok_or_else(|| anyhow!("No decodable video frame"))?;
+        let size = frame.size(0);
+        let mut pixels = frame
+            .as_bytes(0)
+            .ok_or_else(|| anyhow!("Empty frame"))?
+            .to_vec();
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        let rgba = image::RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, pixels)
+            .ok_or_else(|| anyhow!("Invalid frame dimensions"))?;
+        let thumb =
+            crate::media_cache::encode_jpeg_thumbnail(&image::DynamicImage::ImageRgba8(rgba), 160)?;
+        let seconds = player
+            .track
+            .total_duration_ms
+            .div_ceil(1000)
+            .clamp(1, u32::MAX as u64);
+        Ok((frame, thumb, seconds as u32))
+    }
+
     pub fn open(id: String, path: PathBuf, looping: bool, max_edge: u32) -> Result<Self> {
         Self::open_with_audio(id, path, looping, max_edge, "", false)
     }
@@ -548,13 +604,8 @@ impl InlineVideoPlayer {
             audio_engine::decode_audio_file(&path)
                 .ok()
                 .and_then(|decoded| {
-                    ActiveAudioPlayer::start(
-                        format!("vid-{}", id),
-                        decoded,
-                        10,
-                        output_device_name,
-                    )
-                    .ok()
+                    ActiveAudioPlayer::start(format!("vid-{}", id), decoded, 10, output_device_name)
+                        .ok()
                 })
         } else {
             None
@@ -602,7 +653,7 @@ impl InlineVideoPlayer {
         }
     }
 
-    pub fn current_handle(&self) -> Option<&image::Handle> {
+    pub fn current_handle(&self) -> Option<&Arc<RenderImage>> {
         self.current_handle.as_ref()
     }
 
@@ -769,9 +820,13 @@ impl InlineVideoPlayer {
                 let need = w * h * 4;
                 self.rgba_scratch.resize(need, 0);
                 yuv.write_rgba8(&mut self.rgba_scratch[..need]);
-                let (dw, dh, px) =
-                    downscale_rgba_if_needed(&self.rgba_scratch[..need], w as u32, h as u32, self.max_edge);
-                self.current_handle = Some(image::Handle::from_rgba(dw, dh, px));
+                let (dw, dh, px) = downscale_rgba_if_needed(
+                    &self.rgba_scratch[..need],
+                    w as u32,
+                    h as u32,
+                    self.max_edge,
+                );
+                self.current_handle = gpui_image::from_rgba(dw, dh, px);
                 return true;
             }
         }

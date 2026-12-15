@@ -6,8 +6,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-echo "Building RustWisp for macOS (release, native Metal/wgpu + HD webcam, zero WebView)..."
-cargo build --release --features voip-camera
+VERSION="$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)"
+: "${VERSION:?Missing RustWisp version}"
+echo "Building RustWisp v${VERSION} for macOS (release, native GPUI/Metal + HD webcam + libopus VoIP, zero WebView)..."
+cargo build --locked --release --features voip-camera,voip-opus
 
 BIN="$SCRIPT_DIR/target/release/rustwisp"
 if [[ ! -f "$BIN" ]]; then

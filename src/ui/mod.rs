@@ -1,9 +1,16 @@
 pub mod app;
+pub mod assets;
 pub mod canvas_fx;
+pub mod chat_list;
 pub mod ecosystem_views;
 pub mod icons;
 pub mod message_view;
+pub mod modals;
 pub mod overlays;
-pub mod palette;
+pub mod power_features_view;
 pub mod right_drawer;
+mod scrollbar;
 pub mod settings_view;
+pub mod status_view;
+pub mod text_input;
+pub mod theme;

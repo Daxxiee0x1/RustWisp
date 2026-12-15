@@ -6,7 +6,7 @@
 //! delivers clicks/menu actions over an unbounded tokio channel (0% idle CPU, zero polling).
 
 use std::sync::{Arc, OnceLock};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex, mpsc};
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/rustwisp_tray_32.png");
@@ -15,7 +15,10 @@ const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/rustwisp_tray_32.png");
 static BASE_TRAY_RGBA: OnceLock<Vec<u8>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux")),
+    allow(dead_code)
+)]
 pub enum TrayAction {
     ShowWindow,
     ToggleMuteNotifications,
@@ -115,19 +118,17 @@ impl SystemTrayHandle {
             let _ = menu.append_items(&[&item_open, &item_mute, &item_sep, &item_quit]);
 
             let tx_menu = tx.clone();
-            MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
-                match ev.id.as_ref() {
-                    "open" => {
-                        let _ = tx_menu.send(TrayAction::ShowWindow);
-                    }
-                    "mute" => {
-                        let _ = tx_menu.send(TrayAction::ToggleMuteNotifications);
-                    }
-                    "quit" => {
-                        let _ = tx_menu.send(TrayAction::QuitApp);
-                    }
-                    _ => {}
+            MenuEvent::set_event_handler(Some(move |ev: MenuEvent| match ev.id.as_ref() {
+                "open" => {
+                    let _ = tx_menu.send(TrayAction::ShowWindow);
                 }
+                "mute" => {
+                    let _ = tx_menu.send(TrayAction::ToggleMuteNotifications);
+                }
+                "quit" => {
+                    let _ = tx_menu.send(TrayAction::QuitApp);
+                }
+                _ => {}
             }));
 
             let tx_click = tx.clone();

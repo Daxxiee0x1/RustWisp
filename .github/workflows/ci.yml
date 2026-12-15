@@ -25,7 +25,13 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev pkg-config libv4l-dev libclang-dev
+          sudo apt-get install -y build-essential pkg-config cmake libasound2-dev libv4l-dev libclang-dev \
+            libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libfontconfig1-dev libvulkan-dev libwayland-dev
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: brew install cmake
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -34,4 +40,4 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Cargo check
-        run: cargo check --features voip-camera
+        run: cargo check --features voip-camera,voip-opus

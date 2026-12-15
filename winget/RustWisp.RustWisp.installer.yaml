@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 
 PackageIdentifier: RustWisp.RustWisp
-PackageVersion: 1.0.1
+PackageVersion: 1.0.3
 InstallerType: inno
 Scope: user
 InstallModes:
@@ -14,7 +14,7 @@ InstallerSwitches:
 UpgradeBehavior: install
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/Daxxiee0x1/RustWisp/releases/download/v1.0.1/rustwisp-windows-x64-setup.exe
-    InstallerSha256: DC0A9B3F88AEBE1F357B0CB0F5A9EFB03F498157F8815C8FBDE6AABDDC2A0D8E
+    InstallerUrl: https://github.com/Daxxiee0x1/RustWisp/releases/download/v1.0.3/rustwisp-windows-x64-setup.exe
+    InstallerSha256: ${WIN_SETUP_SHA}
 ManifestType: installer
 ManifestVersion: 1.6.0

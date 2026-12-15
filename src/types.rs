@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -92,6 +93,16 @@ impl MessageStatus {
 pub struct MessageReaction {
     pub sender_jid: String,
     pub emoji: String,
+}
+
+impl MessageReaction {
+    pub fn set(list: &mut Vec<Self>, sender: &str, emoji: &str) {
+        list.retain(|r| r.sender_jid != sender);
+        if !emoji.trim().is_empty() {
+            let index = if sender == "You" { 0 } else { list.len() };
+            list.insert(index, Self { sender_jid: sender.into(), emoji: emoji.into() });
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,6 +315,8 @@ pub struct ViewOnceDownloadMeta {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RichMessagePayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setting_notice: Option<String>,
     #[serde(default)]
     pub poll: Option<PollData>,
     #[serde(default)]
@@ -322,6 +335,11 @@ pub struct RichMessagePayload {
     pub view_once_unavailable: bool,
     #[serde(default)]
     pub view_once_meta: Option<ViewOnceDownloadMeta>,
+    // Store only the encrypted download descriptor, not the protocol message or thumbnail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_meta: Option<ViewOnceDownloadMeta>,
+    #[serde(default)]
+    pub original_document_name: bool,
     #[serde(default)]
     pub is_ptt: bool,
     #[serde(default)]
@@ -550,21 +568,23 @@ pub enum PinDurationChoice {
     Hours24,
     Days7,
     Days30,
+    Always,
 }
 
 impl PinDurationChoice {
-    pub const ALL: [Self; 3] = [Self::Hours24, Self::Days7, Self::Days30];
+    pub const ALL: [Self; 4] = [Self::Hours24, Self::Days7, Self::Days30, Self::Always];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Hours24 => "24h",
             Self::Days7 => "7d",
             Self::Days30 => "30d",
+            Self::Always => "Indefinite",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StatusAudience {
     Contacts,
     AllowList,
@@ -736,10 +756,14 @@ pub struct ChannelItem {
     pub verified: bool,
     pub invite_code: Option<String>,
     pub is_admin: bool,
+    pub last_preview: String,
+    pub last_ts: i64,
+    pub unread_count: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelPost {
+    pub poll_options: Vec<String>,
     pub server_id: u64,
     pub message_id: String,
     pub body: String,
@@ -887,8 +911,8 @@ pub struct GroupInfoData {
     pub subject: String,
     pub description: String,
     pub participants: Vec<GroupMemberInfo>,
-    pub is_announcement: bool,
-    pub is_locked: bool,
+    pub permissions: std::collections::BTreeSet<crate::chat_settings::Permission>,
+    pub disappearing_secs: u32,
     pub i_am_participant: bool,
     pub i_am_admin: bool,
 }
@@ -897,6 +921,7 @@ pub struct GroupInfoData {
 pub struct StatusViewerRow {
     pub viewer_jid: String,
     pub ts: i64,
+    pub liked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -911,11 +936,6 @@ pub enum ChatActivityKind {
 pub struct ContactPresence {
     pub online: bool,
     pub last_seen: Option<i64>,
-    pub activity: ChatActivityKind,
-    pub activity_sender: Option<String>,
-    pub activity_updated_at: Option<i64>,
-    /// Active typing/recording senders as `(sender_jid, display_name, last_updated_ts)`.
-    pub typing_senders: Vec<(String, String, i64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1016,9 +1036,7 @@ pub struct MediaAttachment {
 
 impl MediaAttachment {
     pub fn preview_path(&self) -> Option<&Path> {
-        self.thumb_path
-            .as_deref()
-            .or(self.local_path.as_deref())
+        self.thumb_path.as_deref().or(self.local_path.as_deref())
     }
 
     pub fn extension_badge(&self) -> String {
@@ -1044,7 +1062,7 @@ impl MediaAttachment {
         let trimmed = caption.trim();
         match self.kind {
             MediaKind::Document => {
-                let name = self.file_name.as_deref().unwrap_or("Document");
+                let name = crate::formatting::document_name(self.file_name.as_deref(), None, self.mime_type.as_deref());
                 if trimmed.is_empty() {
                     format!("Document: {name}")
                 } else {
@@ -1295,6 +1313,16 @@ pub enum DisappearingTimer {
 impl DisappearingTimer {
     pub const ALL: [Self; 4] = [Self::Off, Self::Hours24, Self::Days7, Self::Days90];
 
+    pub fn label_for_seconds(secs: u32) -> String {
+        Self::ALL
+            .into_iter()
+            .find(|timer| timer.as_seconds() == secs)
+            .map_or_else(
+                || format!("{secs} seconds"),
+                |timer| timer.label().to_owned(),
+            )
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -1464,9 +1492,20 @@ pub struct AppSettings {
     pub chat_lock_hide_chats: bool,
     pub away_message_enabled: bool,
     pub away_message_text: String,
+    pub away_schedule: AutoReplySchedule,
+    pub away_audience: AutoReplyAudience,
+    pub away_audience_jids: Vec<String>,
     pub greeting_message_enabled: bool,
     pub greeting_message_text: String,
+    pub greeting_audience: AutoReplyAudience,
+    pub greeting_audience_jids: Vec<String>,
     pub whisper_cli_path: String,
+    // RustWisp Power Features (non-WA Web extensions)
+    pub anti_revoke_enabled: bool,
+    pub fts5_super_search_enabled: bool,
+    pub auto_transcribe_voice_notes: bool,
+    pub split_pane_enabled: bool,
+    pub unified_inbox_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -1524,19 +1563,68 @@ impl Default for AppSettings {
             custom_bg_path: String::new(),
             custom_bg_color: String::new(),
             custom_bg_dim: 35,
-            minimize_to_tray: cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux")),
+            minimize_to_tray: cfg!(any(
+                target_os = "windows",
+                target_os = "macos",
+                target_os = "linux"
+            )),
             audio_input_device: String::new(),
             audio_output_device: String::new(),
             sidebar_width: 360,
             protect_ip_in_calls: false,
             chat_lock_hide_chats: false,
             away_message_enabled: false,
-            away_message_text: "Thanks for your message. I'm currently away and will reply soon.".to_string(),
+            away_message_text: "Thanks for your message. I'm currently away and will reply soon."
+                .to_string(),
+            away_schedule: AutoReplySchedule::Always,
+            away_audience: AutoReplyAudience::Everyone,
+            away_audience_jids: Vec::new(),
             greeting_message_enabled: false,
-            greeting_message_text: "Welcome! Thanks for reaching out. How can we help you today?".to_string(),
+            greeting_message_text: "Welcome! Thanks for reaching out. How can we help you today?"
+                .to_string(),
+            greeting_audience: AutoReplyAudience::NotInContacts,
+            greeting_audience_jids: Vec::new(),
             whisper_cli_path: String::new(),
+            anti_revoke_enabled: false,
+            fts5_super_search_enabled: true,
+            auto_transcribe_voice_notes: false,
+            split_pane_enabled: true,
+            unified_inbox_enabled: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokedArchiveEntry {
+    pub msg_id: String,
+    pub chat_jid: String,
+    pub sender: String,
+    pub original_body: String,
+    pub media_path: Option<String>,
+    pub original_ts: i64,
+    pub revoked_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuperSearchHit {
+    pub account_id: String,
+    pub account_label: String,
+    pub is_business: bool,
+    pub chat_jid: String,
+    pub msg_id: String,
+    pub sender: String,
+    pub body: String,
+    pub transcript: String,
+    pub ts: i64,
+    pub is_voice_note: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncedStickerItem {
+    pub filehash: String,
+    pub local_path: PathBuf,
+    pub is_favorite: bool,
+    pub updated_at: i64,
 }
 
 impl AppSettings {
@@ -1555,6 +1643,160 @@ pub struct QuickReply {
     pub id: String,
     pub shortcut: String,
     pub message: String,
+}
+
+/// Rich contact record storing saved address-book name, WhatsApp `@username`, push name, and E.164 phone.
+/// Enables exact WhatsApp Web mention priority: Saved Name -> `@username` -> `~PushName` -> `+Phone`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContactRecord {
+    pub key: String,
+    pub phone: String,
+    pub saved_name: String,
+    pub username: String,
+    pub push_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutoReplySchedule {
+    Always,
+    OutsideBusinessHours,
+    CustomWindow { start_mins: u16, end_mins: u16 },
+}
+
+impl AutoReplySchedule {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Always => "Always send",
+            Self::OutsideBusinessHours => "Outside business hours",
+            Self::CustomWindow { .. } => "Custom schedule",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutoReplyAudience {
+    Everyone,
+    NotInContacts,
+    EveryoneExcept,
+    OnlySendTo,
+}
+
+impl AutoReplyAudience {
+    pub const ALL: [Self; 4] = [
+        Self::Everyone,
+        Self::NotInContacts,
+        Self::EveryoneExcept,
+        Self::OnlySendTo,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Everyone => "Everyone",
+            Self::NotInContacts => "Everyone not in address book",
+            Self::EveryoneExcept => "Everyone except...",
+            Self::OnlySendTo => "Only send to...",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharableEventItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub location: String,
+    pub start_ts: i64,
+    pub invite_url: Option<String>,
+    pub guest_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrmCustomerProfile {
+    pub jid: String,
+    pub name: String,
+    pub phone: String,
+    pub email: String,
+    pub notes: String,
+    pub outcome_status: String,
+    pub custom_fields: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAssignmentItem {
+    pub chat_jid: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub opened: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamInviteItem {
+    pub id: String,
+    pub email_or_phone: String,
+    pub role: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmartReplySuggestion {
+    pub text: String,
+    pub tone: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotProfileDetail {
+    pub jid: String,
+    pub persona_id: String,
+    pub name: String,
+    pub tagline: String,
+    pub description: String,
+    pub category: String,
+    pub prompts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelCategoryPreview {
+    pub category: String,
+    pub channels: Vec<DirectoryChannelItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelEnforcementItem {
+    pub id: String,
+    pub reason: String,
+    pub state: String,
+    pub ts: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CtwaAdPageItem {
+    pub page_id: String,
+    pub name: String,
+    pub account_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CtwaReachEstimate {
+    pub daily_min: u64,
+    pub daily_max: u64,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BroadcastCampaignItem {
+    pub id: String,
+    pub name: String,
+    pub message: String,
+    pub recipient_count: usize,
+    pub delivered_count: usize,
+    pub ts: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractiveReplyKind {
+    QuickReplyButton,
+    ListSelection,
+    FlowSubmission,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1614,19 +1856,26 @@ pub enum PrivacyBlurField {
     Messages,
     Previews,
     Contacts,
+    ProfilePics,
     Media,
+    MediaGallery,
     Composer,
+    UnblurOnHover,
 }
 
 /// Standalone hover-to-reveal Privacy Blur configuration (kept separate from main Settings).
+/// Mirrors Privacy Extension for WhatsApp Web (`jbojhlhhggfmmkpefknmbdhlaghehini`) granular controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrivacyBlurConfig {
     pub enabled: bool,
     pub blur_messages: bool,
     pub blur_previews: bool,
     pub blur_contacts: bool,
+    pub blur_profile_pics: bool,
     pub blur_media: bool,
+    pub blur_media_gallery: bool,
     pub blur_composer: bool,
+    pub unblur_on_hover: bool,
     pub strength: BlurStrength,
 }
 
@@ -1637,8 +1886,11 @@ impl Default for PrivacyBlurConfig {
             blur_messages: true,
             blur_previews: true,
             blur_contacts: true,
+            blur_profile_pics: true,
             blur_media: true,
+            blur_media_gallery: true,
             blur_composer: false,
+            unblur_on_hover: true,
             strength: BlurStrength::Heavy,
         }
     }
@@ -1744,7 +1996,8 @@ mod tests {
 
     #[test]
     fn business_and_personal_settings_match_account_kind() {
-        let biz = SettingsSection::for_account(&AccountKind::Business(BusinessProfileInfo::default()));
+        let biz =
+            SettingsSection::for_account(&AccountKind::Business(BusinessProfileInfo::default()));
         assert_eq!(biz.len(), 10);
         assert_eq!(biz[0], SettingsSection::MetaOne);
         assert_eq!(biz[1], SettingsSection::BusinessTools);

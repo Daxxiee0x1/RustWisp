@@ -1,12 +1,5 @@
-//! Pure-Rust pre-send screenshot editor:
-//! - Crop rectangle (normalized drag selection)
-//! - Permanent Blur / Pixelate Redaction Brush (burns mosaic blocks directly into RGBA pixels)
-//! - Highlight Arrow (anti-aliased thick red/amber vector arrow burned into RGBA pixels)
-//! - Undo & Reset stack with interactive `iced::widget::canvas::Program` overlay.
-
-use iced::mouse;
-use iced::widget::canvas::{self, Canvas, Event, Geometry, Path, Stroke};
-use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
+#![allow(dead_code)]
+//! Image edits in normalized coordinates, relative to the result of the previous operation.
 use std::path::Path as FsPath;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +13,7 @@ pub enum EditTool {
 
 #[derive(Debug, Clone)]
 pub enum ImageEditOp {
+    Rotate90,
     Crop {
         x0: f32,
         y0: f32,
@@ -53,14 +47,60 @@ pub enum ImageEditOp {
     },
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct EditHistory {
+    applied: Vec<ImageEditOp>,
+    undone: Vec<ImageEditOp>,
+}
+
+impl EditHistory {
+    pub fn operations(&self) -> &[ImageEditOp] {
+        &self.applied
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.undone.is_empty()
+    }
+
+    pub fn push(&mut self, op: ImageEditOp) {
+        self.undone.clear();
+        self.applied.push(op);
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(op) = self.applied.pop() else {
+            return false;
+        };
+        self.undone.push(op);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(op) = self.undone.pop() else {
+            return false;
+        };
+        self.applied.push(op);
+        true
+    }
+}
+
 /// Applies an ordered stack of edit operations onto a fresh RGBA image loaded from `src_path`,
 /// burning redaction pixelation, arrows, and crops permanently into the pixel buffer.
-pub fn render_edited_rgba(src_path: &FsPath, ops: &[ImageEditOp]) -> anyhow::Result<::image::RgbaImage> {
-    let bytes = std::fs::read(src_path)?;
-    let mut img = ::image::load_from_memory(&bytes)?.to_rgba8();
+pub fn render_edited_rgba(
+    src_path: &FsPath,
+    ops: &[ImageEditOp],
+) -> anyhow::Result<::image::RgbaImage> {
+    let input = std::io::BufReader::new(std::fs::File::open(src_path)?);
+    let decoded = crate::media_cache::decode_preview(input, 96 * 1024 * 1024)
+        .ok_or_else(|| anyhow::anyhow!("Unsupported or oversized image"))?;
+    let mut img = decoded.into_rgba8();
     for op in ops {
         match op {
-            ImageEditOp::BlurStroke { points, radius_norm } => {
+            ImageEditOp::Rotate90 => img = image::imageops::rotate90(&img),
+            ImageEditOp::BlurStroke {
+                points,
+                radius_norm,
+            } => {
                 apply_pixelate_stroke(&mut img, points, *radius_norm);
             }
             ImageEditOp::HighlightArrow { start, end } => {
@@ -85,15 +125,12 @@ pub fn render_edited_rgba(src_path: &FsPath, ops: &[ImageEditOp]) -> anyhow::Res
             }
             ImageEditOp::Crop { x0, y0, x1, y1 } => {
                 let (w, h) = (img.width() as f32, img.height() as f32);
-                let lx = (x0.min(*x1).clamp(0.0, 0.98) * w).round() as u32;
-                let ty = (y0.min(*y1).clamp(0.0, 0.98) * h).round() as u32;
-                let rx = (x0.max(*x1).clamp(0.02, 1.0) * w).round() as u32;
-                let by = (y0.max(*y1).clamp(0.02, 1.0) * h).round() as u32;
-                let cw = rx.saturating_sub(lx).max(16).min(img.width().saturating_sub(lx));
-                let ch = by.saturating_sub(ty).max(16).min(img.height().saturating_sub(ty));
-                if cw >= 16 && ch >= 16 {
-                    img = ::image::imageops::crop_imm(&img, lx, ty, cw, ch).to_image();
-                }
+                let lx = (x0.min(*x1).clamp(0., 1.) * w).round() as u32;
+                let ty = (y0.min(*y1).clamp(0., 1.) * h).round() as u32;
+                let rx = (x0.max(*x1).clamp(0., 1.) * w).round() as u32;
+                let by = (y0.max(*y1).clamp(0., 1.) * h).round() as u32;
+                anyhow::ensure!(rx > lx && by > ty, "Select a larger crop");
+                img = image::imageops::crop_imm(&img, lx, ty, rx - lx, by - ty).to_image();
             }
         }
     }
@@ -108,54 +145,70 @@ fn apply_pixelate_stroke(img: &mut ::image::RgbaImage, points: &[(f32, f32)], ra
     let min_dim = w.min(h) as f32;
     let radius = (min_dim * radius_norm).clamp(8.0, 96.0);
     let block = ((min_dim * 0.022).round() as u32).clamp(8, 24);
-    let src = img.clone();
-
-    let mut bx = 0u32;
-    while bx < w {
-        let mut by = 0u32;
-        while by < h {
-            let cx = bx as f32 + block as f32 * 0.5;
-            let cy = by as f32 + block as f32 * 0.5;
-            let hit = points.iter().any(|&(px, py)| {
-                let dx = cx - px * w as f32;
-                let dy = cy - py * h as f32;
-                dx * dx + dy * dy <= radius * radius
-            });
-            if hit {
-                let x_end = (bx + block).min(w);
-                let y_end = (by + block).min(h);
-                let mut r_sum = 0u64;
-                let mut g_sum = 0u64;
-                let mut b_sum = 0u64;
-                let mut a_sum = 0u64;
-                let mut cnt = 0u64;
-                for y in by..y_end {
-                    for x in bx..x_end {
-                        let px = src.get_pixel(x, y);
-                        r_sum += u64::from(px[0]);
-                        g_sum += u64::from(px[1]);
-                        b_sum += u64::from(px[2]);
-                        a_sum += u64::from(px[3]);
-                        cnt += 1;
-                    }
-                }
-                if cnt > 0 {
-                    let avg = ::image::Rgba([
-                        (r_sum / cnt) as u8,
-                        (g_sum / cnt) as u8,
-                        (b_sum / cnt) as u8,
-                        (a_sum / cnt) as u8,
-                    ]);
-                    for y in by..y_end {
-                        for x in bx..x_end {
-                            img.put_pixel(x, y, avg);
-                        }
+    // Mark whole blocks along each segment, including fast drags with few pointer events.
+    let cols = w.div_ceil(block);
+    let mut hit = vec![false; (cols * h.div_ceil(block)) as usize];
+    let mut prev = points[0];
+    for &next in points {
+        let (x, y) = (prev.0 * w as f32, prev.1 * h as f32);
+        let (dx, dy) = ((next.0 - prev.0) * w as f32, (next.1 - prev.1) * h as f32);
+        let steps = (dx.hypot(dy) / (radius * 0.5)).ceil().max(1.) as usize;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let (cx, cy) = (x + dx * t, y + dy * t);
+            let rows =
+                (cy - radius) as u32 / block..=(cy + radius).min((h - 1) as f32) as u32 / block;
+            for row in rows {
+                for col in
+                    (cx - radius) as u32 / block..=(cx + radius).min((w - 1) as f32) as u32 / block
+                {
+                    let bx = (col * block) as f32;
+                    let by = (row * block) as f32;
+                    let dist_x = cx - cx.clamp(bx, bx + block as f32);
+                    let dist_y = cy - cy.clamp(by, by + block as f32);
+                    if dist_x * dist_x + dist_y * dist_y <= radius * radius {
+                        hit[(row * cols + col) as usize] = true;
                     }
                 }
             }
-            by += block;
         }
-        bx += block;
+        prev = next;
+    }
+    for (index, marked) in hit.into_iter().enumerate() {
+        if marked {
+            let bx = (index as u32 % cols) * block;
+            let by = (index as u32 / cols) * block;
+            let x_end = (bx + block).min(w);
+            let y_end = (by + block).min(h);
+            let mut r_sum = 0u64;
+            let mut g_sum = 0u64;
+            let mut b_sum = 0u64;
+            let mut a_sum = 0u64;
+            let mut cnt = 0u64;
+            for y in by..y_end {
+                for x in bx..x_end {
+                    let px = img.get_pixel(x, y);
+                    r_sum += u64::from(px[0]);
+                    g_sum += u64::from(px[1]);
+                    b_sum += u64::from(px[2]);
+                    a_sum += u64::from(px[3]);
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                let avg = ::image::Rgba([
+                    (r_sum / cnt) as u8,
+                    (g_sum / cnt) as u8,
+                    (b_sum / cnt) as u8,
+                    (a_sum / cnt) as u8,
+                ]);
+                for y in by..y_end {
+                    for x in bx..x_end {
+                        img.put_pixel(x, y, avg);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -168,7 +221,7 @@ fn apply_highlight_arrow(img: &mut ::image::RgbaImage, start: (f32, f32), end: (
     let dx = x1 - x0;
     let dy = y1 - y0;
     let len = (dx * dx + dy * dy).sqrt();
-    if len < 6.0 {
+    if len < 1.0 {
         return;
     }
     let thickness = (w.min(h) * 0.012).clamp(3.0, 14.0);
@@ -189,7 +242,11 @@ fn apply_highlight_arrow(img: &mut ::image::RgbaImage, start: (f32, f32), end: (
     draw_thick_segment(img, x1, y1, right_x, right_y, thickness, color);
 }
 
-fn apply_draw_stroke(img: &mut ::image::RgbaImage, points: &[(f32, f32)], color: ::image::Rgba<u8>) {
+fn apply_draw_stroke(
+    img: &mut ::image::RgbaImage,
+    points: &[(f32, f32)],
+    color: ::image::Rgba<u8>,
+) {
     if points.is_empty() {
         return;
     }
@@ -305,48 +362,132 @@ fn apply_circle_mask(img: &mut ::image::RgbaImage) {
 
 fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch.to_ascii_uppercase() {
-        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
-        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
-        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
-        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
-        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
-        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
-        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
-        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
-        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
-        '0' => [0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110],
-        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
-        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
-        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
-        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
-        '?' => [0b01110, 0b10001, 0b00010, 0b00100, 0b00100, 0b00000, 0b00100],
-        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
-        ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000],
-        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
-        ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'F' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111,
+        ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'J' => [
+            0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
+        ],
+        '0' => [
+            0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110,
+        ],
+        '!' => [
+            0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100,
+        ],
+        '?' => [
+            0b01110, 0b10001, 0b00010, 0b00100, 0b00100, 0b00000, 0b00100,
+        ],
+        '.' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100,
+        ],
+        ',' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000,
+        ],
+        '-' => [
+            0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
+        ],
+        ':' => [
+            0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000,
+        ],
         _ => [0; 7],
     }
 }
@@ -439,218 +580,218 @@ fn draw_thick_segment(
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CropRect {
+    pub min: (f32, f32),
+    pub max: (f32, f32),
+}
+
+impl CropRect {
+    pub fn operation(self) -> ImageEditOp {
+        let (x0, y0) = self.min;
+        let (x1, y1) = self.max;
+        ImageEditOp::Crop { x0, y0, x1, y1 }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct EditorDragState {
-    dragging: bool,
-    start: Option<(f32, f32)>,
-    current: Option<(f32, f32)>,
-    stroke: Vec<(f32, f32)>,
+    pub dragging: bool,
+    pub start: Option<(f32, f32)>,
+    pub current: Option<(f32, f32)>,
+    pub stroke: Vec<(f32, f32)>,
+    pub selection: Option<CropRect>,
 }
 
-/// Interactive overlay canvas sitting directly on top of the Media Composer image preview.
-pub struct ImageEditorOverlay<Message> {
-    pub tool: EditTool,
-    pub accent: Color,
-    pub on_commit: Box<dyn Fn(ImageEditOp) -> Message>,
-}
-
-impl<Message> canvas::Program<Message> for ImageEditorOverlay<Message> {
-    type State = EditorDragState;
-
-    fn update(
-        &self,
-        state: &mut Self::State,
-        event: Event,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> (canvas::event::Status, Option<Message>) {
-        if self.tool == EditTool::None {
-            state.dragging = false;
-            return (canvas::event::Status::Ignored, None);
+impl EditorDragState {
+    pub fn crop_rect(&self) -> Option<CropRect> {
+        if !self.dragging {
+            return self.selection;
         }
-        let norm = |p: Point| -> (f32, f32) {
-            (
-                ((p.x - bounds.x) / bounds.width.max(1.0)).clamp(0.0, 1.0),
-                ((p.y - bounds.y) / bounds.height.max(1.0)).clamp(0.0, 1.0),
-            )
-        };
-        match event {
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                if let Some(pos) = cursor.position_in(bounds) {
-                    let pt = norm(Point::new(bounds.x + pos.x, bounds.y + pos.y));
-                    state.dragging = true;
-                    state.start = Some(pt);
-                    state.current = Some(pt);
-                    state.stroke.clear();
-                    state.stroke.push(pt);
-                    return (canvas::event::Status::Captured, None);
-                }
-            }
-            Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
-                if let Some(pos) = cursor.position() {
-                    let pt = norm(pos);
-                    state.current = Some(pt);
-                    if matches!(self.tool, EditTool::BlurBrush | EditTool::DrawPen) {
-                        let push = state
-                            .stroke
-                            .last()
-                            .map(|last| (last.0 - pt.0).hypot(last.1 - pt.1) > 0.01_f32)
-                            .unwrap_or(true);
-                        if push {
-                            state.stroke.push(pt);
-                        }
-                    }
-                    return (canvas::event::Status::Captured, None);
-                }
-            }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
-                state.dragging = false;
-                let start = state.start.take();
-                let end = state.current.take();
-                let stroke = std::mem::take(&mut state.stroke);
-                let op = match self.tool {
-                    EditTool::Crop => {
-                        if let (Some(a), Some(b)) = (start, end) {
-                            if (a.0 - b.0).abs() > 0.05 && (a.1 - b.1).abs() > 0.05 {
-                                Some(ImageEditOp::Crop {
-                                    x0: a.0,
-                                    y0: a.1,
-                                    x1: b.0,
-                                    y1: b.1,
-                                })
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    EditTool::HighlightArrow => {
-                        if let (Some(a), Some(b)) = (start, end) {
-                            if (a.0 - b.0).hypot(a.1 - b.1) > 0.03 {
-                                Some(ImageEditOp::HighlightArrow { start: a, end: b })
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    EditTool::BlurBrush => {
-                        if !stroke.is_empty() {
-                            Some(ImageEditOp::BlurStroke {
-                                points: stroke,
-                                radius_norm: 0.045,
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                    EditTool::DrawPen => {
-                        if !stroke.is_empty() {
-                            Some(ImageEditOp::DrawStroke {
-                                points: stroke,
-                                color: [33, 192, 99, 255],
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                    EditTool::None => None,
-                };
-                if let Some(op) = op {
-                    return (canvas::event::Status::Captured, Some((self.on_commit)(op)));
-                }
-                return (canvas::event::Status::Captured, None);
-            }
-            _ => {}
-        }
-        (canvas::event::Status::Ignored, None)
+        let (a, b) = (self.start?, self.current?);
+        Some(CropRect {
+            min: (a.0.min(b.0), a.1.min(b.1)),
+            max: (a.0.max(b.0), a.1.max(b.1)),
+        })
     }
 
-    fn draw(
-        &self,
-        state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        if !state.dragging {
-            return vec![frame.into_geometry()];
-        }
-        let to_px = |pt: (f32, f32)| Point::new(pt.0 * bounds.width, pt.1 * bounds.height);
-        match self.tool {
-            EditTool::Crop => {
-                if let (Some(a), Some(b)) = (state.start, state.current) {
-                    let pa = to_px(a);
-                    let pb = to_px(b);
-                    let x = pa.x.min(pb.x);
-                    let y = pa.y.min(pb.y);
-                    let w = (pa.x - pb.x).abs();
-                    let h = (pa.y - pb.y).abs();
-                    frame.fill_rectangle(
-                        Point::new(x, y),
-                        Size::new(w, h),
-                        Color::from_rgba(0.129, 0.753, 0.388, 0.16),
-                    );
-                    frame.stroke(
-                        &Path::rectangle(Point::new(x, y), Size::new(w, h)),
-                        Stroke::default().with_color(self.accent).with_width(2.0),
-                    );
+    pub fn begin_crop(&mut self, pt: (f32, f32), tolerance: (f32, f32)) {
+        self.begin(pt);
+        if let Some(CropRect { min, max }) = self.selection {
+            for (x, opposite_x) in [(min.0, max.0), (max.0, min.0)] {
+                for (y, opposite_y) in [(min.1, max.1), (max.1, min.1)] {
+                    if (pt.0 - x).abs() < tolerance.0 && (pt.1 - y).abs() < tolerance.1 {
+                        self.start = Some((opposite_x, opposite_y));
+                        self.current = Some((x, y));
+                        return;
+                    }
                 }
             }
+        }
+    }
+
+    pub fn begin(&mut self, pt: (f32, f32)) {
+        self.dragging = true;
+        self.start = Some(pt);
+        self.current = Some(pt);
+        self.stroke.clear();
+        self.stroke.push(pt);
+    }
+
+    pub fn move_to(&mut self, tool: EditTool, pt: (f32, f32)) {
+        if !self.dragging {
+            return;
+        }
+        self.current = Some(pt);
+        if matches!(tool, EditTool::BlurBrush | EditTool::DrawPen) {
+            let push = self
+                .stroke
+                .last()
+                .map(|last| (last.0 - pt.0).hypot(last.1 - pt.1) > 0.001)
+                .unwrap_or(true);
+            if push {
+                self.stroke.push(pt);
+            }
+        }
+    }
+
+    pub fn finish(&mut self, tool: EditTool) -> Option<ImageEditOp> {
+        if !self.dragging {
+            return None;
+        }
+        if tool == EditTool::Crop
+            && let Some(rect) = self.crop_rect()
+            && rect.max.0 - rect.min.0 >= 0.002
+            && rect.max.1 - rect.min.1 >= 0.002
+        {
+            self.selection = Some(rect);
+        }
+        self.dragging = false;
+        let start = self.start.take();
+        let end = self.current.take();
+        let stroke = std::mem::take(&mut self.stroke);
+        match tool {
+            EditTool::Crop => None,
             EditTool::HighlightArrow => {
-                if let (Some(a), Some(b)) = (state.start, state.current) {
-                    let pa = to_px(a);
-                    let pb = to_px(b);
-                    let line = Path::line(pa, pb);
-                    frame.stroke(
-                        &line,
-                        Stroke::default()
-                            .with_color(Color::from_rgb(1.0, 0.23, 0.19))
-                            .with_width(3.5),
-                    );
-                }
+                let (a, b) = (start?, end?);
+                ((a.0 - b.0).hypot(a.1 - b.1) > 0.005)
+                    .then_some(ImageEditOp::HighlightArrow { start: a, end: b })
             }
-            EditTool::BlurBrush => {
-                let r = bounds.width.min(bounds.height) * 0.045;
-                for &pt in &state.stroke {
-                    frame.fill(
-                        &Path::circle(to_px(pt), r),
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.32),
-                    );
-                }
-            }
-            EditTool::DrawPen => {
-                for seg in state.stroke.windows(2) {
-                    let line = Path::line(to_px(seg[0]), to_px(seg[1]));
-                    frame.stroke(
-                        &line,
-                        Stroke::default()
-                            .with_color(Color::from_rgb(0.129, 0.753, 0.388))
-                            .with_width(3.5),
-                    );
-                }
-            }
-            EditTool::None => {}
+            EditTool::BlurBrush => (!stroke.is_empty()).then_some(ImageEditOp::BlurStroke {
+                points: stroke,
+                radius_norm: 0.045,
+            }),
+            EditTool::DrawPen => (!stroke.is_empty()).then_some(ImageEditOp::DrawStroke {
+                points: stroke,
+                color: [33, 192, 99, 255],
+            }),
+            EditTool::None => None,
         }
-        vec![frame.into_geometry()]
     }
 }
 
-pub fn image_editor_canvas<'a, Message: 'a>(
-    tool: EditTool,
-    accent: Color,
-    on_commit: impl Fn(ImageEditOp) -> Message + 'static,
-) -> Element<'a, Message> {
-    Canvas::new(ImageEditorOverlay {
-        tool,
-        accent,
-        on_commit: Box::new(on_commit),
-    })
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn crop_release_does_not_commit() {
+        let mut drag = EditorDragState::default();
+        drag.begin((0.8, 0.9));
+        drag.move_to(EditTool::Crop, (0.1, 0.2));
+        assert!(drag.finish(EditTool::Crop).is_none());
+        let rect = drag.selection.unwrap();
+        assert_eq!(rect.min, (0.1, 0.2));
+        assert_eq!(rect.max, (0.8, 0.9));
+        drag.begin_crop((0.8, 0.2), (0.02, 0.02));
+        drag.move_to(EditTool::Crop, (0.65, 0.3));
+        assert!(drag.finish(EditTool::Crop).is_none());
+        let resized = drag.selection.unwrap();
+        assert_eq!(resized.min, (0.1, 0.3));
+        assert_eq!(resized.max, (0.65, 0.9));
+    }
+
+    #[test]
+    fn history_replays_at_original_resolution_and_branches_after_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.png");
+        let original = RgbaImage::from_fn(1600, 80, |x, y| Rgba([x as u8, y as u8, 0, 255]));
+        original.save(&path).unwrap();
+        let mut history = EditHistory::default();
+        history.push(ImageEditOp::Crop {
+            x0: 1.,
+            y0: 0.75,
+            x1: 0.5,
+            y1: 0.25,
+        });
+        let cropped = render_edited_rgba(&path, history.operations()).unwrap();
+        assert_eq!(cropped.dimensions(), (800, 40));
+        assert_eq!(cropped.get_pixel(0, 0), original.get_pixel(800, 20));
+        history.push(ImageEditOp::Rotate90);
+        assert_eq!(
+            render_edited_rgba(&path, history.operations())
+                .unwrap()
+                .dimensions(),
+            (40, 800)
+        );
+        assert!(history.undo());
+        assert_eq!(
+            render_edited_rgba(&path, history.operations()).unwrap(),
+            cropped
+        );
+        assert!(history.undo());
+        assert!(!history.undo());
+        assert_eq!(
+            render_edited_rgba(&path, history.operations()).unwrap(),
+            original
+        );
+        assert!(history.redo());
+        assert_eq!(
+            render_edited_rgba(&path, history.operations()).unwrap(),
+            cropped
+        );
+        history.push(ImageEditOp::CircleMask);
+        assert!(!history.redo());
+    }
+
+    #[test]
+    fn pen_and_arrow_are_separate_reversible_pixel_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original.png");
+        let blank = RgbaImage::from_pixel(200, 100, Rgba([255; 4]));
+        blank.save(&path).unwrap();
+        let mut history = EditHistory::default();
+        let mut drag = EditorDragState::default();
+        drag.begin((0.1, 0.2));
+        drag.move_to(EditTool::DrawPen, (0.9, 0.2));
+        history.push(drag.finish(EditTool::DrawPen).unwrap());
+        let pen = render_edited_rgba(&path, history.operations()).unwrap();
+        assert_eq!(pen[(100, 20)], Rgba([33, 192, 99, 255]));
+        drag.begin((0.5, 0.3));
+        drag.move_to(EditTool::HighlightArrow, (0.5, 0.9));
+        history.push(drag.finish(EditTool::HighlightArrow).unwrap());
+        let both = render_edited_rgba(&path, history.operations()).unwrap();
+        assert_eq!(both[(100, 20)], pen[(100, 20)]);
+        assert_eq!(both[(100, 80)], Rgba([255, 59, 48, 255]));
+        assert!(history.undo());
+        assert_eq!(
+            render_edited_rgba(&path, history.operations()).unwrap(),
+            pen
+        );
+        assert!(history.redo());
+        assert_eq!(
+            render_edited_rgba(&path, history.operations()).unwrap(),
+            both
+        );
+        assert_eq!(image::open(&path).unwrap().into_rgba8(), blank);
+    }
+
+    #[test]
+    fn fast_redaction_covers_pixels_between_events() {
+        let mut img = RgbaImage::from_fn(320, 80, |x, _| Rgba([255 * (x % 2) as u8, 0, 0, 255]));
+        apply_pixelate_stroke(&mut img, &[(0.05, 0.5), (0.95, 0.5)], 0.045);
+        assert_eq!(img.get_pixel(160, 40)[0], 127);
+        assert_eq!(img.get_pixel(160, 0)[0], 0);
+    }
 }

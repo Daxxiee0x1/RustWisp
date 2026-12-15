@@ -1,6 +1,9 @@
-use std::path::{Path, PathBuf};
+#![allow(dead_code)]
+use std::path::Path;
+#[cfg(not(windows))]
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "windows")]
@@ -8,36 +11,6 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-#[cfg(target_os = "windows")]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetCurrentProcess() -> *mut std::ffi::c_void;
-    fn SetProcessWorkingSetSize(
-        h_process: *mut std::ffi::c_void,
-        min_size: usize,
-        max_size: usize,
-    ) -> i32;
-}
-
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-unsafe extern "C" {
-    fn malloc_trim(pad: usize) -> i32;
-}
-
-/// Hints the OS allocator to release transient decode/sync pages back to the kernel,
-/// keeping steady-state resident memory flat after history sync or lightbox close.
-pub fn trim_working_set() {
-    #[cfg(target_os = "windows")]
-    unsafe {
-        let proc_handle = GetCurrentProcess();
-        let _ = SetProcessWorkingSetSize(proc_handle, usize::MAX, usize::MAX);
-    }
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    unsafe {
-        let _ = malloc_trim(0);
-    }
-}
 
 #[cfg(target_os = "windows")]
 #[link(name = "shell32")]
@@ -68,7 +41,10 @@ pub fn shell_execute_open(target: &str) -> anyhow::Result<()> {
             })
             .unwrap_or_else(|| target.replace('/', "\\"))
     };
-    let file: Vec<u16> = OsStr::new(&normalized).encode_wide().chain(Some(0)).collect();
+    let file: Vec<u16> = OsStr::new(&normalized)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
     // Pass NULL verb so Windows uses the registered default association (works with UWP Photos / PDF viewers).
     // SAFETY: Null-terminated UTF-16 string stays alive across the synchronous Win32 ShellExecuteW call.
     let res = unsafe {
@@ -90,7 +66,9 @@ pub fn shell_execute_open(target: &str) -> anyhow::Result<()> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| anyhow::anyhow!("ShellExecuteW ({res}) and explorer fallback failed: {e}"))?;
+            .map_err(|e| {
+                anyhow::anyhow!("ShellExecuteW ({res}) and explorer fallback failed: {e}")
+            })?;
     }
     Ok(())
 }
@@ -117,23 +95,8 @@ pub fn shell_execute_open_with(target: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-static LAST_TOAST_MS: AtomicI64 = AtomicI64::new(0);
+static ALERTS: OnceLock<Mutex<crate::runtime::AlertGate>> = OnceLock::new();
 
-fn allow_toast_now() -> bool {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let prev = LAST_TOAST_MS.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(prev) < 1200 {
-        return false;
-    }
-    LAST_TOAST_MS
-        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-        .is_ok()
-}
-
-/// Registers or removes OS-level login autostart for `RustWisp`.
 pub fn set_start_at_login(enabled: bool) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     let exe_str = exe.to_string_lossy().to_string();
@@ -225,42 +188,28 @@ pub fn set_start_at_login(enabled: bool) -> anyhow::Result<()> {
 
 /// Dispatches a native OS desktop notification asynchronously without blocking the UI thread.
 pub fn send_desktop_notification(title: String, body: String) {
-    if !allow_toast_now() {
+    send_chat_notification("", title, body);
+}
+
+pub fn send_chat_notification(chat_jid: &str, title: String, body: String) {
+    if !ALERTS
+        .get_or_init(Default::default)
+        .lock()
+        .is_ok_and(|mut alerts| alerts.allow(chat_jid, std::time::Instant::now()))
+    {
         return;
     }
+    #[cfg(windows)]
+    windows_toast::enqueue(chat_jid.to_owned(), title, body);
+    #[cfg(not(windows))]
+    notify_other(title, body);
+}
+
+#[cfg(not(windows))]
+fn notify_other(title: String, body: String) {
     std::thread::spawn(move || {
         let clean_title: String = title.chars().filter(|c| *c != '\0').take(96).collect();
         let clean_body: String = body.chars().filter(|c| *c != '\0').take(220).collect();
-
-        #[cfg(target_os = "windows")]
-        {
-            let esc_t = clean_title.replace('\'', "''");
-            let esc_b = clean_body.replace('\'', "''");
-            let script = format!(
-                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
-                 $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
-                 $nodes = $t.GetElementsByTagName('text'); \
-                 $nodes.Item(0).AppendChild($t.CreateTextNode('{esc_t}')) | Out-Null; \
-                 $nodes.Item(1).AppendChild($t.CreateTextNode('{esc_b}')) | Out-Null; \
-                 $toast = [Windows.UI.Notifications.ToastNotification]::new($t); \
-                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('RustWisp').Show($toast)"
-            );
-            let _ = Command::new("powershell")
-                .args([
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    &script,
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
 
         #[cfg(target_os = "macos")]
         {
@@ -277,7 +226,18 @@ pub fn send_desktop_notification(title: String, body: String) {
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
             let _ = Command::new("notify-send")
-                .args(["-a", "RustWisp", "-i", "rustwisp", &clean_title, &clean_body])
+                .args([
+                    "-a",
+                    "RustWisp",
+                    "-i",
+                    "rustwisp",
+                    "-c",
+                    "im.received",
+                    "-h",
+                    "string:desktop-entry:rustwisp",
+                    &clean_title,
+                    &clean_body,
+                ])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn();
@@ -304,28 +264,17 @@ pub fn play_call_ring_cue(output_device: &str) {
 }
 
 /// Reads an image directly from the OS clipboard (`Win+Shift+S`, PrintScreen, Copy Image)
-/// and writes it to a timestamped PNG inside `media_dir` for immediate Media Composer staging.
-pub fn read_clipboard_image_to_png(media_dir: &Path) -> Option<PathBuf> {
-    let mut cb = arboard::Clipboard::new().ok()?;
-    let img_data = cb.get_image().ok()?;
-    if img_data.width == 0 || img_data.height == 0 {
-        return None;
-    }
-    let rgba = ::image::RgbaImage::from_raw(
-        img_data.width as u32,
-        img_data.height as u32,
-        img_data.bytes.into_owned(),
-    )?;
-    let _ = std::fs::create_dir_all(media_dir);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let out_path = media_dir.join(format!("clipboard_{nanos}.png"));
-    ::image::DynamicImage::ImageRgba8(rgba)
-        .save_with_format(&out_path, ::image::ImageFormat::Png)
-        .ok()?;
-    Some(out_path)
+/// and writes it to a temporary PNG for the media composer.
+pub fn read_clipboard_image_to_png(
+    media_dir: &Path,
+) -> anyhow::Result<crate::media_cache::UploadPath> {
+    let data = arboard::Clipboard::new()?
+        .get_image()
+        .map_err(|err| match err {
+            arboard::Error::ContentNotAvailable => anyhow::anyhow!("No image on the clipboard."),
+            other => other.into(),
+        })?;
+    crate::media_cache::UploadPath::clipboard_png(media_dir, data.width, data.height, &data.bytes)
 }
 
 /// Opens an HTTP(S) URL in the user's default system browser.
@@ -380,4 +329,84 @@ pub fn open_temp_view_once_and_shred(bytes: Vec<u8>, ext: &str) -> anyhow::Resul
         let _ = std::fs::remove_file(&tmp_path);
     });
     Ok(())
+}
+
+#[cfg(windows)]
+pub mod windows_toast {
+    use std::{
+        collections::VecDeque,
+        sync::{OnceLock, mpsc},
+    };
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+    use windows::{
+        Data::Xml::Dom::XmlDocument,
+        Foundation::TypedEventHandler,
+        UI::Notifications::{ToastNotification, ToastNotificationManager},
+        core::{HSTRING, IInspectable},
+    };
+    type Payload = (String, String, String);
+    static QUEUE: OnceLock<mpsc::SyncSender<Payload>> = OnceLock::new();
+    static CLICKS: OnceLock<tokio::sync::mpsc::Sender<String>> = OnceLock::new();
+    pub fn subscribe() -> tokio::sync::mpsc::Receiver<String> {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let _ = CLICKS.set(tx);
+        rx
+    }
+    fn xml(value: &str, limit: usize) -> String {
+        value
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(*c, '\u{ffff}' | '\u{fffe}'))
+            .take(limit)
+            .collect::<String>()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+    fn show((jid, title, body): Payload) -> windows::core::Result<ToastNotification> {
+        let doc = XmlDocument::new()?;
+        doc.LoadXml(&HSTRING::from(format!("<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",xml(&title,96),xml(&body,220))))?;
+        let toast = ToastNotification::CreateToastNotification(&doc)?;
+        if !jid.is_empty() {
+            toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
+                move |_, _| {
+                    if let Some(tx) = CLICKS.get() {
+                        let _ = tx.try_send(jid.clone());
+                    }
+                    Ok(())
+                },
+            ))?;
+        }
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("RustWisp"))?
+            .Show(&toast)?;
+        Ok(toast)
+    }
+    pub fn enqueue(jid: String, title: String, body: String) {
+        let queue = QUEUE.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel(8);
+            std::thread::spawn(move || {
+                // SAFETY: this new worker owns its apartment and balances initialization
+                // on the same thread after releasing all WinRT objects.
+                if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+                    eprintln!("Unable to initialize Windows notifications");
+                    return;
+                }
+                let mut active = VecDeque::new();
+                for notification in rx {
+                    match show(notification) {
+                        Ok(toast) => {
+                            if active.len() == 32 {
+                                active.pop_front();
+                            }
+                            active.push_back(toast);
+                        }
+                        Err(_) => eprintln!("Unable to display Windows notification"),
+                    }
+                }
+                drop(active);
+                unsafe { RoUninitialize() };
+            });
+            tx
+        });
+        let _ = queue.try_send((jid, title, body));
+    }
 }

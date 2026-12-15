@@ -1,8 +1,8 @@
 [package]
 name = "rustwisp"
-version = "1.0.0"
+version = "1.0.3"
 edition = "2024"
-description = "RustWisp - Pure native Rust desktop messenger for WhatsApp (iced + wgpu, zero WebView, zero telemetry)"
+description = "RustWisp - Pure native Rust desktop messenger for WhatsApp (GPUI native GPU, zero WebView, zero telemetry)"
 repository = "https://github.com/Daxxiee0x1/RustWisp"
 
 [features]
@@ -13,19 +13,23 @@ voip-opus = ["whatsapp-rust/voip-libopus"]
 passkey = ["whatsapp-rust/passkey"]
 # Optional native webcam capture for VoIP video calls (Windows Media Foundation / macOS AVFoundation / Linux V4L2).
 voip-camera = ["dep:nokhwa"]
-# Optional CPU renderer (`ICED_BACKEND=tiny-skia`) to eliminate ~80 MB DX12 GPU driver overhead on Windows.
-low-ram = ["iced/tiny-skia"]
+# Optional reduced-memory cache profile for constrained systems.
+low-ram = []
 
 [dependencies]
-iced = { version = "0.13", features = ["tokio", "wgpu", "qr_code", "svg", "image", "canvas", "advanced"] }
+gpui = "0.2.2"
+smallvec = "1.15"
+qrcode = { version = "0.14", default-features = false }
+unicode-segmentation = "1.12"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time"] }
-whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust.git", rev = "9801bc7ee9df4affa17fee141b4b1c300c5ff404", features = ["voip-mlow", "voip-relay-native"] }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust.git", rev = "90a60d6b", features = ["voip-mlow", "voip-relay-native"] }
 openh264 = "0.9"
 nokhwa = { version = "0.10", optional = true, features = ["input-native"] }
 cpal = "0.18"
 ringbuf = "0.6"
 rusqlite = { version = "0.43", features = ["bundled"] }
 rfd = "0.15"
+tempfile = "3.27"
 emojis = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 arboard = "3"
@@ -40,6 +44,11 @@ anyhow = "1.0"
 hayro = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 roxmltree = "0.21"
+base64 = "0.22"
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+rars = { version = "0.13.4", default-features = false }
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["deflate"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 tray-icon = "0.21"
@@ -49,8 +58,15 @@ xcap = "0.10"
 ksni = { version = "0.3", default-features = false, features = ["blocking", "tokio", "ayatana"] }
 x11rb = { version = "0.13", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = ["UI_Notifications", "Data_Xml_Dom", "Foundation", "Win32_System_WinRT"] }
+
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+# GPUI's zed-async-tar still requests xattr 0.2, which uses libc::ENOATTR on Linux.
+[patch.crates-io]
+xattr = { path = "compat/xattr" }
 
 [profile.release]
 opt-level = "z"

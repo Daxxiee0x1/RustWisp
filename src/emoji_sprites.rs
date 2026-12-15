@@ -3,24 +3,42 @@
 //! Decodes the sheet transiently on cache miss, slices only requested 32x32 tiles into a bounded LRU
 //! (<= 1.2 MB RAM active, ~250 KB after closing picker), and immediately drops the decoded sheet.
 
-use iced::widget::{image, text};
-use iced::{ContentFit, Element, Length};
+use crate::gpui_image;
+use gpui::{
+    AnyElement, IntoElement, ObjectFit, ParentElement, RenderImage, Styled, StyledImage, div, img,
+    px,
+};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const SHEET_PNG: &[u8] = include_bytes!("../assets/apple_emoji_32.png");
 const MAP_TSV: &str = include_str!("../assets/apple_emoji_map.txt");
 const CELL_STRIDE: u32 = 34;
 const TILE_SIZE: u32 = 32;
-const MAX_CACHED_TILES: usize = 640;
-const CORE_RETAIN_TILES: usize = 64;
+const MAX_CACHED_TILES: usize = 1280;
+const CORE_RETAIN_TILES: usize = 96;
 
 static SPRITE_MAP: OnceLock<HashMap<String, (u16, u16)>> = OnceLock::new();
 static SPRITE_CACHE: OnceLock<Mutex<EmojiSpriteCache>> = OnceLock::new();
 
 struct EmojiSpriteCache {
-    handles: HashMap<String, image::Handle>,
+    handles: HashMap<String, Arc<RenderImage>>,
     order: VecDeque<String>,
+}
+
+impl EmojiSpriteCache {
+    fn insert(&mut self, key: String, handle: Arc<RenderImage>) {
+        if self.handles.contains_key(&key) {
+            return;
+        }
+        while self.order.len() >= MAX_CACHED_TILES {
+            if let Some(evict) = self.order.pop_front() {
+                self.handles.remove(&evict);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.handles.insert(key, handle);
+    }
 }
 
 impl Default for EmojiSpriteCache {
@@ -97,13 +115,14 @@ pub fn warm_batch<'a>(items: impl IntoIterator<Item = &'a str>) {
     if missing.is_empty() {
         return;
     }
-    let Ok(decoded) = ::image::load_from_memory_with_format(SHEET_PNG, ::image::ImageFormat::Png) else {
+    let Ok(decoded) = ::image::load_from_memory_with_format(SHEET_PNG, ::image::ImageFormat::Png)
+    else {
         return;
     };
-    let rgba = decoded.to_rgba8();
+    let rgba = decoded.into_rgba8();
     let (sw, sh) = (rgba.width(), rgba.height());
     let raw = rgba.as_raw();
-    let mut sliced: Vec<(String, image::Handle)> = Vec::with_capacity(missing.len());
+    let mut sliced: Vec<(String, Arc<RenderImage>)> = Vec::with_capacity(missing.len());
     for (key, gx, gy) in missing {
         let ox = (gx as u32) * CELL_STRIDE + 1;
         let oy = (gy as u32) * CELL_STRIDE + 1;
@@ -118,27 +137,33 @@ pub fn warm_batch<'a>(items: impl IntoIterator<Item = &'a str>) {
             tile[dst_start..dst_start + row_bytes]
                 .copy_from_slice(&raw[src_start..src_start + row_bytes]);
         }
-        sliced.push((key, image::Handle::from_rgba(TILE_SIZE, TILE_SIZE, tile)));
+        if let Some(handle) = gpui_image::from_rgba(TILE_SIZE, TILE_SIZE, tile) {
+            sliced.push((key, handle));
+        }
     }
-    // Decoded sheet `rgba` & `decoded` drop immediately right here.
     drop(rgba);
-    drop(decoded);
-    crate::os_integration::trim_working_set();
 
     if let Ok(mut guard) = cache().lock() {
         for (key, handle) in sliced {
-            if guard.handles.contains_key(&key) {
-                continue;
-            }
-            while guard.order.len() >= MAX_CACHED_TILES {
-                if let Some(evict) = guard.order.pop_front() {
-                    guard.handles.remove(&evict);
-                }
-            }
-            guard.order.push_back(key.clone());
-            guard.handles.insert(key, handle);
+            guard.insert(key, handle);
         }
     }
+}
+
+pub(crate) fn blurred_tile(emoji: &str, size: f32, sigma: f32) -> Option<Arc<RenderImage>> {
+    let sigma = sigma * TILE_SIZE as f32 / size;
+    let key = normalize_key(emoji);
+    let variant = format!("{key}:blur:{sigma}");
+    let original = {
+        let guard = cache().lock().ok()?;
+        if let Some(hit) = guard.handles.get(&variant) {
+            return Some(hit.clone());
+        }
+        guard.handles.get(&key)?.clone()
+    };
+    let blurred = gpui_image::blur(&original, sigma)?;
+    cache().lock().ok()?.insert(variant, blurred.clone());
+    Some(blurred)
 }
 
 /// Trims the emoji tile cache down to the most recent ~64 core emojis (~250 KB RAM).
@@ -152,7 +177,7 @@ pub fn trim_to_core() {
     }
 }
 
-pub fn get_handle(emoji: &str) -> Option<image::Handle> {
+pub fn get_handle(emoji: &str) -> Option<Arc<RenderImage>> {
     let key = normalize_key(emoji);
     if key.is_empty() {
         return None;
@@ -171,40 +196,46 @@ pub fn get_handle(emoji: &str) -> Option<image::Handle> {
     None
 }
 
-/// Renders a real glossy Apple / WhatsApp emoji image at `size` px, falling back cleanly to text.
-pub fn render_emoji<'a, Message: 'a>(emoji: &str, size: f32) -> Element<'a, Message> {
+/// Renders a real glossy Apple / WhatsApp 15.1 emoji image at `size` px in GPUI (zero `[]` tofu boxes).
+pub fn render_emoji_gpui(emoji: &str, size: f32) -> AnyElement {
     if let Some(h) = get_handle(emoji) {
-        image(h)
-            .width(Length::Fixed(size))
-            .height(Length::Fixed(size))
-            .content_fit(ContentFit::Contain)
-            .into()
+        img(h)
+            .w(px(size))
+            .h(px(size))
+            .object_fit(ObjectFit::Contain)
+            .into_any_element()
     } else {
-        text(emoji.to_string())
-            .size(size)
-            .shaping(text::Shaping::Advanced)
-            .into()
+        div()
+            .text_size(px(size))
+            .line_height(px(size))
+            .child(emoji.to_string())
+            .into_any_element()
     }
 }
 
-/// Fast-path renderer for already-warmed picker grids: NEVER triggers a synchronous 17.8 MB PNG
-/// decode on a single cache miss inside `view()`.
-pub fn render_emoji_cached<'a, Message: 'a>(emoji: &str, size: f32) -> Element<'a, Message> {
+/// Fast-path GPUI renderer for already-warmed picker grids (never triggers synchronous sheet decode).
+pub fn render_emoji_cached_gpui(emoji: &str, size: f32) -> AnyElement {
     let key = normalize_key(emoji);
     let cached = (!key.is_empty())
-        .then(|| cache().lock().ok().and_then(|g| g.handles.get(&key).cloned()))
+        .then(|| {
+            cache()
+                .lock()
+                .ok()
+                .and_then(|g| g.handles.get(&key).cloned())
+        })
         .flatten();
     if let Some(h) = cached {
-        image(h)
-            .width(Length::Fixed(size))
-            .height(Length::Fixed(size))
-            .content_fit(ContentFit::Contain)
-            .into()
+        img(h)
+            .w(px(size))
+            .h(px(size))
+            .object_fit(ObjectFit::Contain)
+            .into_any_element()
     } else {
-        text(emoji.to_string())
-            .size(size)
-            .shaping(text::Shaping::Advanced)
-            .into()
+        div()
+            .text_size(px(size))
+            .line_height(px(size))
+            .child(emoji.to_string())
+            .into_any_element()
     }
 }
 

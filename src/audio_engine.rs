@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Pure-Rust audio engine:
 //! - In-app voice note / audio player (`cpal` + `ogg`/`mousiki` Opus + `symphonia` fallback)
 //!   with real amplitude waveform extraction, scrubbing, WSOLA pitch-preserving 1x/1.5x/2x speed,
@@ -112,7 +113,9 @@ pub fn compute_waveform_peaks(samples: &[i16], bars: usize) -> Vec<f32> {
     let mut max_rms = 0.001f32;
     for i in 0..bars {
         let start = (i * samples.len()) / bars;
-        let end = ((i + 1) * samples.len() / bars).max(start + 1).min(samples.len());
+        let end = ((i + 1) * samples.len() / bars)
+            .max(start + 1)
+            .min(samples.len());
         let slice = &samples[start..end.min(start + chunk.max(1))];
         let sum_sq: f32 = slice
             .iter()
@@ -184,7 +187,8 @@ fn decode_ogg_opus(path: &Path) -> Result<DecodedAudio> {
             if let Ok(n) = dec.decode(data, &mut frame_buf, false) {
                 if channels == 2 {
                     for i in 0..n {
-                        let mono = ((i32::from(frame_buf[i * 2]) + i32::from(frame_buf[i * 2 + 1])) / 2) as i16;
+                        let mono = ((i32::from(frame_buf[i * 2]) + i32::from(frame_buf[i * 2 + 1]))
+                            / 2) as i16;
                         pcm_out.push(mono);
                     }
                 } else {
@@ -226,7 +230,12 @@ fn decode_with_symphonia(path: &Path) -> Result<DecodedAudio> {
         hint.with_extension(ext);
     }
     let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
         .map_err(|e| anyhow!("audio probe failed: {e}"))?;
     let mut format = probed.format;
     let track = format
@@ -287,7 +296,7 @@ struct PlaybackShared {
     stop: AtomicBool,
     finished: AtomicBool,
     position_samples: AtomicU64,
-    speed_x10: AtomicU32, // 10 = 1.0x, 15 = 1.5x, 20 = 2.0x
+    speed_x10: AtomicU32,  // 10 = 1.0x, 15 = 1.5x, 20 = 2.0x
     volume_pct: AtomicU32, // 0..=100
 }
 
@@ -386,7 +395,9 @@ impl ActiveAudioPlayer {
 
     pub fn seek_fraction(&self, frac: f32) {
         let target = ((frac.clamp(0.0, 0.995)) * self.total_samples as f32) as u64;
-        self.shared.position_samples.store(target, Ordering::Relaxed);
+        self.shared
+            .position_samples
+            .store(target, Ordering::Relaxed);
         self.shared.finished.store(false, Ordering::Relaxed);
     }
 
@@ -524,7 +535,8 @@ fn build_playback_stream(
                             scaler.sync_to(ext_pos as f64);
                         }
                         let speed = shared.speed_x10.load(Ordering::Relaxed) as f64 / 10.0;
-                        let gain = (shared.volume_pct.load(Ordering::Relaxed).min(100) as f32) / 100.0;
+                        let gain =
+                            (shared.volume_pct.load(Ordering::Relaxed).min(100) as f32) / 100.0;
                         for frame in data.chunks_mut(channels) {
                             if scaler.phase as usize >= samples.len() {
                                 shared.finished.store(true, Ordering::Relaxed);
@@ -590,7 +602,9 @@ impl NativeVoiceRecorder {
 
         let paused = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
-        let captured_48k = Arc::new(Mutex::new(Vec::<i16>::with_capacity(OPUS_RATE as usize * 10)));
+        let captured_48k = Arc::new(Mutex::new(Vec::<i16>::with_capacity(
+            OPUS_RATE as usize * 10,
+        )));
         let live_peaks = Arc::new(Mutex::new(vec![0.14f32; 32]));
 
         let p_t = Arc::clone(&paused);
@@ -599,9 +613,17 @@ impl NativeVoiceRecorder {
         let peaks_t = Arc::clone(&live_peaks);
 
         std::thread::spawn(move || {
-            if let Ok(stream) =
-                build_record_stream(&device, &config, format, channels, src_rate, p_t, Arc::clone(&s_t), cap_t, peaks_t)
-            {
+            if let Ok(stream) = build_record_stream(
+                &device,
+                &config,
+                format,
+                channels,
+                src_rate,
+                p_t,
+                Arc::clone(&s_t),
+                cap_t,
+                peaks_t,
+            ) {
                 if stream.play().is_ok() {
                     while !s_t.load(Ordering::Relaxed) {
                         std::thread::sleep(std::time::Duration::from_millis(30));
@@ -628,11 +650,7 @@ impl NativeVoiceRecorder {
     }
 
     pub fn duration_secs(&self) -> f32 {
-        let len = self
-            .captured_48k
-            .lock()
-            .map(|g| g.len())
-            .unwrap_or(0);
+        let len = self.captured_48k.lock().map(|g| g.len()).unwrap_or(0);
         len as f32 / OPUS_RATE as f32
     }
 
@@ -733,7 +751,8 @@ fn build_record_stream(
                             return;
                         }
                         let rms = (sum_sq / mono.len() as f32).sqrt();
-                        let bar = (0.14 + (rms * 4.5).clamp(0.0, 1.0).powf(0.75) * 0.86).clamp(0.14, 1.0);
+                        let bar =
+                            (0.14 + (rms * 4.5).clamp(0.0, 1.0).powf(0.75) * 0.86).clamp(0.14, 1.0);
                         if let Ok(mut peaks) = live_peaks.try_lock() {
                             if peaks.len() >= 32 {
                                 peaks.remove(0);
@@ -803,7 +822,12 @@ pub fn encode_ogg_opus(path: &Path, samples_48k: &[i16]) -> Result<()> {
     opus_head.extend_from_slice(&OPUS_RATE.to_le_bytes());
     opus_head.extend_from_slice(&0i16.to_le_bytes()); // output gain
     opus_head.push(0); // channel mapping family 0
-    writer.write_packet(opus_head, serial, ogg::writing::PacketWriteEndInfo::EndPage, 0)?;
+    writer.write_packet(
+        opus_head,
+        serial,
+        ogg::writing::PacketWriteEndInfo::EndPage,
+        0,
+    )?;
 
     // RFC 7845 OpusTags
     let vendor = b"rustwisp";
@@ -812,7 +836,12 @@ pub fn encode_ogg_opus(path: &Path, samples_48k: &[i16]) -> Result<()> {
     opus_tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
     opus_tags.extend_from_slice(vendor);
     opus_tags.extend_from_slice(&0u32.to_le_bytes()); // 0 user comments
-    writer.write_packet(opus_tags, serial, ogg::writing::PacketWriteEndInfo::EndPage, 0)?;
+    writer.write_packet(
+        opus_tags,
+        serial,
+        ogg::writing::PacketWriteEndInfo::EndPage,
+        0,
+    )?;
 
     // Audio frames (20 ms = 960 samples @ 48 kHz)
     let mut frame_i16 = vec![0i16; OPUS_FRAME_SAMPLES];
@@ -904,7 +933,12 @@ fn synthesize_chime(cue: AudioCue, rate: u32) -> Vec<f32> {
             // Warm harmonic arpeggiated desktop ring pulse (A4 + C#5 + E5)
             let total = (sr * 0.85) as usize;
             let mut out = Vec::with_capacity(total);
-            let notes = [(0.0f32, 440.0f32), (0.14, 554.37), (0.28, 659.25), (0.44, 880.0)];
+            let notes = [
+                (0.0f32, 440.0f32),
+                (0.14, 554.37),
+                (0.28, 659.25),
+                (0.44, 880.0),
+            ];
             for i in 0..total {
                 let t = i as f32 / sr;
                 let mut s = 0.0f32;

@@ -1,190 +1,209 @@
-//! Pure-Rust Animated GIF, Animated WebP Sticker, and Streaming H.264 MP4-GIF cache.
-//! Tightly bounded for minimal RAM (only 1 RGBA frame held per MP4-GIF; compact caps on GIF/WebP)
-//! and completely paused/evicted when hidden or minimized (0% idle CPU).
-
+//! Account-local decoded animations. Only visible assets advance their clocks.
+use crate::gpui_image;
 use crate::video_engine::InlineVideoPlayer;
-use ::image::AnimationDecoder;
-use iced::widget::image;
-use std::collections::{HashMap, VecDeque};
-use std::io::Cursor;
+use gpui::{
+    App, AppContext, Context, Entity, IntoElement, ObjectFit, Render, RenderImage, Styled,
+    StyledImage, Window, img,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-const MAX_ANIM_SLOTS: usize = 16;
-const MAX_FRAMES_PER_ANIM: usize = 64;
-const MAX_FRAME_EDGE: u32 = 256;
-const MAX_MP4_GIF_SLOTS: usize = 4;
-const MAX_MP4_GIF_EDGE: u32 = 320;
+const MAX_ANIM_SLOTS: usize = 40;
+const ANIM_SOFT: usize = 16 * 1024 * 1024;
+const ANIM_HARD: usize = 32 * 1024 * 1024;
 
-#[derive(Clone)]
-pub struct DecodedAnimation {
-    pub frames: Vec<(image::Handle, u32)>, // (RGBA handle, delay_ms)
+pub struct FrameSurface(Arc<RenderImage>);
+impl Render for FrameSurface {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        img(self.0.clone())
+            .size_full()
+            .object_fit(ObjectFit::Contain)
+    }
 }
 
+pub struct DecodedAnimation {
+    frames: Vec<Arc<RenderImage>>,
+    clock: crate::sticker::Clock,
+}
+
+#[derive(Default)]
 pub struct AnimatedMediaCache {
-    entries: HashMap<PathBuf, Option<DecodedAnimation>>,
+    entries: HashMap<PathBuf, (DecodedAnimation, Entity<FrameSurface>)>,
+    stills: HashSet<PathBuf>,
     order: VecDeque<PathBuf>,
     mp4_gifs: HashMap<PathBuf, Option<InlineVideoPlayer>>,
     mp4_order: VecDeque<PathBuf>,
-}
-
-impl Default for AnimatedMediaCache {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            mp4_gifs: HashMap::new(),
-            mp4_order: VecDeque::new(),
-        }
-    }
+    retired: Vec<Arc<RenderImage>>,
 }
 
 impl AnimatedMediaCache {
-    /// Ensures a GIF, animated WebP, or MP4-GIF path has been probed/opened for inline animation.
-    pub fn ensure_loaded(&mut self, path: &Path) {
-        self.ensure_loaded_with_key(path, path);
+    pub fn bytes(&self) -> usize {
+        self.entries.values().flat_map(|(anim, _)| &anim.frames)
+            .filter_map(|frame| frame.as_bytes(0)).map(<[u8]>::len).sum()
     }
 
-    /// Stores decoded animation frames under `cache_key` while reading bytes from `actual_path`.
-    pub fn ensure_loaded_with_key(&mut self, cache_key: &Path, actual_path: &Path) {
-        let ext = actual_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        if ext == "mp4" {
-            if self.mp4_gifs.contains_key(cache_key) {
-                return;
+    pub fn take_retired(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.retired)
+    }
+
+    pub fn trim_inactive(&mut self, visible: &HashSet<PathBuf>) {
+        self.order.retain(|path| visible.contains(path));
+        self.entries.retain(|path, (anim, _)| {
+            if visible.contains(path) { return true; }
+            self.retired.append(&mut anim.frames);
+            false
+        });
+        self.stills.retain(|path| visible.contains(path));
+        self.trim(visible);
+    }
+
+    pub fn trim(&mut self, visible: &HashSet<PathBuf>) {
+        self.mp4_gifs.retain(|key, _| visible.contains(key));
+        self.mp4_order.retain(|key| visible.contains(key));
+        let bytes = |a: &DecodedAnimation| a.frames.iter().filter_map(|im| im.as_bytes(0))
+            .map(<[u8]>::len).sum::<usize>();
+        let mut total: usize = self.entries.values().map(|(a, _)| bytes(a)).sum();
+        let soft = if visible.is_empty() { 0 } else { ANIM_SOFT };
+        while total > soft {
+            let index = self.order.iter().position(|p| !visible.contains(p))
+                .or_else(|| (total > ANIM_HARD).then_some(0));
+            let Some(key) = index.and_then(|i| self.order.remove(i)) else { break };
+            if let Some((old, _)) = self.entries.remove(&key) {
+                total = total.saturating_sub(bytes(&old));
+                self.retired.extend(old.frames);
             }
-            let player = InlineVideoPlayer::open(
-                cache_key.to_string_lossy().into_owned(),
-                actual_path.to_path_buf(),
-                true,
-                MAX_MP4_GIF_EDGE,
-            )
-            .ok();
-            if self.mp4_order.len() >= MAX_MP4_GIF_SLOTS {
-                if let Some(evict) = self.mp4_order.pop_front() {
-                    self.mp4_gifs.remove(&evict);
+        }
+        crate::profile::gauge("animation_bytes", total);
+    }
+
+    pub fn has_entry(&self, path: &Path) -> bool {
+        self.stills.contains(path)
+            || self.entries.contains_key(path)
+            || self.mp4_gifs.contains_key(path)
+    }
+    pub fn insert_video(&mut self, key: PathBuf, player: Option<InlineVideoPlayer>) {
+        if self.mp4_order.len() >= 4
+            && let Some(old) = self.mp4_order.pop_front()
+        {
+            self.mp4_gifs.remove(&old);
+        }
+        self.mp4_order.push_back(key.clone());
+        self.mp4_gifs.insert(key, player);
+    }
+    pub fn insert(&mut self, key: PathBuf, decoded: Option<DecodedAnimation>, cx: &mut App) {
+        let Some(anim) = decoded else {
+            if self.stills.len() >= 1024
+                && let Some(old) = self.stills.iter().next().cloned()
+            {
+                self.stills.remove(&old);
+            }
+            self.stills.insert(key);
+            return;
+        };
+        self.order.retain(|k| *k != key);
+        if self.order.len() >= MAX_ANIM_SLOTS
+            && let Some(old) = self.order.pop_front()
+        {
+            if let Some((old, _)) = self.entries.remove(&old) {
+                self.retired.extend(old.frames);
+            }
+        }
+        self.order.push_back(key.clone());
+        let Some(first) = anim.frames.first() else { return };
+        let surface = cx.new(|_| FrameSurface(first.clone()));
+        if let Some((old, _)) = self.entries.insert(key, (anim, surface)) {
+            self.retired.extend(old.frames);
+        }
+    }
+
+    pub fn surface(&self, path: &Path) -> Option<Entity<FrameSurface>> {
+        self.entries.get(path).map(|(_, view)| view.clone())
+    }
+
+    pub fn forget(&mut self, path: &Path) {
+        self.mp4_gifs.remove(path);
+        self.mp4_order.retain(|p| p != path);
+        self.stills.remove(path);
+        if let Some((old, _)) = self.entries.remove(path) {
+            self.retired.extend(old.frames);
+        }
+        self.order.retain(|p| p != path);
+    }
+
+    pub fn advance(&mut self, visible: &HashSet<PathBuf>, dt: u64, cx: &mut App) -> bool {
+        for path in visible {
+            let Some((anim, view)) = self.entries.get_mut(path) else {
+                continue;
+            };
+            let previous = anim.clock.frame().0;
+            anim.clock.advance(dt);
+            let current = anim.clock.frame().0;
+            if current != previous {
+                view.update(cx, |surface, cx| {
+                    surface.0 = anim.frames[current].clone();
+                    cx.notify();
+                });
+            }
+        }
+        self.tick_mp4_gifs(dt, visible);
+        self.mp4_gifs.keys().any(|p| visible.contains(p))
+    }
+
+    pub fn delay(&self, visible: &HashSet<PathBuf>) -> Option<u64> {
+        visible
+            .iter()
+            .filter_map(|p| {
+                if self.mp4_gifs.get(p).is_some_and(Option::is_some) {
+                    return Some(40);
                 }
-            }
-            self.mp4_order.push_back(cache_key.to_path_buf());
-            self.mp4_gifs.insert(cache_key.to_path_buf(), player);
-            return;
-        }
-        if self.entries.contains_key(cache_key) {
-            return;
-        }
-        let decoded = decode_animated_frames(actual_path);
-        if self.order.len() >= MAX_ANIM_SLOTS {
-            if let Some(evict) = self.order.pop_front() {
-                self.entries.remove(&evict);
-            }
-        }
-        self.order.push_back(cache_key.to_path_buf());
-        self.entries.insert(cache_key.to_path_buf(), decoded);
+                self.entries.get(p)?.0.clock.frame().1
+            })
+            .min()
     }
 
-    /// Advances all active streaming MP4-GIF slots by `dt_ms` (called on 60ms MotionPulse).
-    pub fn tick_mp4_gifs(&mut self, dt_ms: u64) {
-        for slot in self.mp4_gifs.values_mut().flatten() {
-            let _ = slot.advance(dt_ms);
+    /// Only visible streaming clips advance on a motion tick.
+    pub fn tick_mp4_gifs(&mut self, dt_ms: u64, visible: &HashSet<PathBuf>) {
+        for (path, slot) in &mut self.mp4_gifs {
+            if visible.contains(path)
+                && let Some(player) = slot
+            {
+                let _ = player.advance(dt_ms);
+            }
         }
     }
 
-    pub fn current_frame(&self, path: &Path, elapsed_ms: u64) -> Option<&image::Handle> {
+    pub fn current_frame(&self, path: &Path) -> Option<&Arc<RenderImage>> {
         if let Some(Some(player)) = self.mp4_gifs.get(path) {
             return player.current_handle();
         }
-        let anim = self.entries.get(path)?.as_ref()?;
-        if anim.frames.len() <= 1 {
-            return anim.frames.first().map(|(h, _)| h);
-        }
-        let total_ms: u64 = anim.frames.iter().map(|(_, d)| u64::from(*d)).sum::<u64>().max(100);
-        let mut t = elapsed_ms % total_ms;
-        for (h, delay) in &anim.frames {
-            let d = u64::from(*delay);
-            if t < d {
-                return Some(h);
-            }
-            t -= d;
-        }
-        anim.frames.first().map(|(h, _)| h)
-    }
-
-    pub fn has_any_animated(&self) -> bool {
-        self.entries
-            .values()
-            .any(|v| v.as_ref().is_some_and(|a| a.frames.len() > 1))
-            || self.mp4_gifs.values().any(Option::is_some)
+        let anim = &self.entries.get(path)?.0;
+        anim.frames.get(anim.clock.frame().0)
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        for (_, (anim, _)) in self.entries.drain() {
+            self.retired.extend(anim.frames);
+        }
+        self.stills.clear();
         self.order.clear();
         self.mp4_gifs.clear();
         self.mp4_order.clear();
     }
 }
 
-fn decode_animated_frames(path: &Path) -> Option<DecodedAnimation> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if ext != "gif" && ext != "webp" {
+pub(crate) fn decode_animated_frames(path: &Path) -> Option<DecodedAnimation> {
+    if std::fs::metadata(path).ok()?.len() > 8 * 1024 * 1024 {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() > 8 * 1024 * 1024 {
-        return None;
-    }
-
-    let raw_frames: Vec<::image::Frame> = if ext == "gif" {
-        let dec = ::image::codecs::gif::GifDecoder::new(Cursor::new(&bytes)).ok()?;
-        dec.into_frames()
-            .take(MAX_FRAMES_PER_ANIM)
-            .filter_map(Result::ok)
-            .collect()
-    } else {
-        let dec = ::image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes)).ok()?;
-        if !dec.has_animation() {
-            return None;
-        }
-        dec.into_frames()
-            .take(MAX_FRAMES_PER_ANIM)
-            .filter_map(Result::ok)
-            .collect()
-    };
-
-    if raw_frames.len() <= 1 {
-        return None;
-    }
-
-    let mut frames = Vec::with_capacity(raw_frames.len());
-    for frame in raw_frames {
-        let (num, den) = frame.delay().numer_denom_ms();
-        let delay_ms = if den == 0 {
-            80
-        } else {
-            (num / den).clamp(30, 1000)
-        };
-        let rgba = frame.into_buffer();
-        let (w, h) = (rgba.width(), rgba.height());
-        let (fw, fh, raw_px) = if w > MAX_FRAME_EDGE || h > MAX_FRAME_EDGE {
-            let resized = ::image::DynamicImage::ImageRgba8(rgba)
-                .thumbnail(MAX_FRAME_EDGE, MAX_FRAME_EDGE)
-                .to_rgba8();
-            (resized.width(), resized.height(), resized.into_raw())
-        } else {
-            (w, h, rgba.into_raw())
-        };
-        frames.push((image::Handle::from_rgba(fw, fh, raw_px), delay_ms));
-    }
-
-    if frames.len() > 1 {
-        Some(DecodedAnimation { frames })
-    } else {
-        None
-    }
+    let animation = crate::sticker::decode(&std::fs::read(path).ok()?)?;
+    let frames = animation
+        .frames
+        .into_iter()
+        .map(|im| gpui_image::from_rgba(im.width(), im.height(), im.into_raw()))
+        .collect::<Option<Vec<_>>>()?;
+    Some(DecodedAnimation {
+        frames,
+        clock: animation.clock,
+    })
 }

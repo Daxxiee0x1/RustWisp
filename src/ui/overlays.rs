@@ -1,5197 +1,4773 @@
-use crate::accounts::AccountRegistry;
+//! Phase 4 — Complete 1:1 GPUI 0.2.2 Overlays Parity Suite (all 18 GitHub overlays).
+
 use crate::emoji_sprites;
+use crate::file_preview::{DocAlign, DocBlock, FilePreviewContent};
 use crate::formatting;
-use crate::image_editor::{self, EditTool};
-use crate::store::sqlite::{ChatRow, MessageRow};
+use crate::image_editor::{EditTool, ImageEditOp};
+use crate::ui::app::AttachmentEdit;
+use crate::media_cache;
 use crate::types::{
-    format_file_size, AccountKind, ActiveCallState, BlurStrength, BusinessLabel, EmojiCategory,
-    EmojiSkinTone, IncomingCallOffer, MediaKind, MessageDirection, MessageId, MuteDuration,
-    PinDurationChoice, PrivacyBlurConfig, PrivacyBlurField, ScheduledMessage, StatusUpdateItem,
-    VoipVideoSourceMode,
+    BlurStrength, EmojiCategory, EmojiSkinTone, MediaKind, MessageDirection, MessageId,
+    PrivacyBlurField, VoipVideoSourceMode,
 };
 use crate::ui::app::{
-    CachedGif, InlineModal, LightboxMedia, LocalSticker, PendingAttachment, PickerMode,
-    RightDrawerMode, SidebarTab, StickerPreview, UiMsg,
+    ContextMenuState, InlineModal, LinkStatus, PickerMode, RightDrawerMode, SidebarTab,
+    StickerBrowser, StickerTab, WaGpuiApp, chat_listener,
 };
-use crate::ui::icons;
-use crate::ui::palette::Palette;
-use crate::video_engine::InlineVideoPlayer;
-use iced::mouse;
-use iced::widget::{
-    button, column, container, horizontal_space, image, mouse_area, row, scrollable, slider,
-    stack, text, text_input, vertical_space,
+use crate::ui::canvas_fx;
+use crate::ui::settings_view::{
+    choice_chip, input_wrap, primary_btn, subtle_btn, toggle_switch_row,
 };
-use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Shadow, Vector};
+use crate::ui::theme::{Palette, file_badge_color};
+use crate::wa_bridge::WaCommand;
+use gpui::{
+    AnyElement, ClickEvent, Context, IntoElement, MouseButton, ObjectFit, SharedString, Styled,
+    StyledImage, Window, div, img, prelude::*, px, rgb, rgba, svg,
+};
 
-/// Captures mouse/touch/wheel events over full-screen overlays so the underlying chat never
-/// scrolls or receives clicks, WITHOUT calling `renderer.with_layer(...)` (which triggers an
-/// `iced 0.13` `wgpu` SVG/image z-order & post-close ghosting bug in `iced::widget::opaque`).
-struct BlockPointer<'a, Message> {
-    content: Element<'a, Message>,
-}
+mod archive;
+mod document;
+mod editor;
+mod pdf;
+mod reading;
+mod sheet;
+mod slides;
+pub(super) mod photo;
 
-fn block_pointer<'a, Message: 'a>(
-    content: impl Into<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    Element::new(BlockPointer {
-        content: content.into(),
-    })
-}
-
-impl<'a, Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
-    for BlockPointer<'a, Message>
-{
-    fn size(&self) -> iced::Size<Length> {
-        self.content.as_widget().size()
-    }
-
-    fn size_hint(&self) -> iced::Size<Length> {
-        self.content.as_widget().size_hint()
-    }
-
-    fn tag(&self) -> iced::advanced::widget::tree::Tag {
-        self.content.as_widget().tag()
-    }
-
-    fn state(&self) -> iced::advanced::widget::tree::State {
-        self.content.as_widget().state()
-    }
-
-    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
-        self.content.as_widget().children()
-    }
-
-    fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
-        self.content.as_widget().diff(tree);
-    }
-
-    fn layout(
-        &self,
-        tree: &mut iced::advanced::widget::Tree,
-        renderer: &iced::Renderer,
-        limits: &iced::advanced::layout::Limits,
-    ) -> iced::advanced::layout::Node {
-        self.content.as_widget().layout(tree, renderer, limits)
-    }
-
-    fn operate(
-        &self,
-        state: &mut iced::advanced::widget::Tree,
-        layout: iced::advanced::Layout<'_>,
-        renderer: &iced::Renderer,
-        operation: &mut dyn iced::advanced::widget::Operation,
-    ) {
-        self.content
-            .as_widget()
-            .operate(state, layout, renderer, operation);
-    }
-
-    fn on_event(
-        &mut self,
-        state: &mut iced::advanced::widget::Tree,
-        event: iced::Event,
-        layout: iced::advanced::Layout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &iced::Renderer,
-        clipboard: &mut dyn iced::advanced::Clipboard,
-        shell: &mut iced::advanced::Shell<'_, Message>,
-        viewport: &iced::Rectangle,
-    ) -> iced::event::Status {
-        let is_pointer = matches!(event, iced::Event::Mouse(_) | iced::Event::Touch(_));
-        let status = self.content.as_widget_mut().on_event(
-            state, event, layout, cursor, renderer, clipboard, shell, viewport,
-        );
-        if status == iced::event::Status::Captured {
-            status
-        } else if is_pointer && cursor.is_over(layout.bounds()) {
-            iced::event::Status::Captured
-        } else {
-            iced::event::Status::Ignored
-        }
-    }
-
-    fn mouse_interaction(
-        &self,
-        state: &iced::advanced::widget::Tree,
-        layout: iced::advanced::Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &iced::Rectangle,
-        renderer: &iced::Renderer,
-    ) -> mouse::Interaction {
-        self.content
-            .as_widget()
-            .mouse_interaction(state, layout, cursor, viewport, renderer)
-    }
-
-    fn draw(
-        &self,
-        tree: &iced::advanced::widget::Tree,
-        renderer: &mut iced::Renderer,
-        theme: &iced::Theme,
-        style: &iced::advanced::renderer::Style,
-        layout: iced::advanced::Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &iced::Rectangle,
-    ) {
-        self.content
-            .as_widget()
-            .draw(tree, renderer, theme, style, layout, cursor, viewport);
-    }
-
-    fn overlay<'b>(
-        &'b mut self,
-        state: &'b mut iced::advanced::widget::Tree,
-        layout: iced::advanced::Layout<'_>,
-        renderer: &iced::Renderer,
-        translation: Vector,
-    ) -> Option<iced::advanced::overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
-        self.content
-            .as_widget_mut()
-            .overlay(state, layout, renderer, translation)
-    }
-}
-
-/// Transparent click-outside backdrop that closes any floating popover without shifting layout.
-pub fn backdrop_layer<'a>(scrim: Color, dismiss: UiMsg) -> Element<'a, UiMsg> {
-    mouse_area(
-        container(text(""))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(scrim)),
-                ..Default::default()
-            }),
-    )
-    .on_press(dismiss)
-    .into()
-}
-
-pub fn view_chat_list_menu_overlay<'a>(
+fn overlay_menu_row(
+    id: impl Into<SharedString>,
+    icon_path: &'static str,
+    label: &str,
+    color: gpui::Rgba,
     pal: Palette,
-    account_kind: &AccountKind,
-    anim: f32,
-) -> Element<'a, UiMsg> {
-    let eased = ease_out_cubic(anim);
-    let target_h = if account_kind.is_business() { 384.0 } else { 226.0 };
-    let slide_top = 54.0 - (1.0 - eased) * 10.0;
-    let mut m = column![].spacing(2).padding(8);
-    if account_kind.is_business() {
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .rounded(px(8.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(pal.bg_hover))
+        .on_click(on_click)
+        .child(svg().path(icon_path).size(px(16.0)).text_color(color))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .text_color(color)
+                .child(label.to_string()),
+        )
+        .into_any_element()
+}
+
+// ============================================================================
+// 1. Chat List `⋮` Menu Overlay (`view_chat_list_menu_overlay`)
+// ============================================================================
+
+pub fn render_chat_list_menu_overlay(
+    app: &WaGpuiApp,
+    pal: Palette,
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let is_biz = app.account_kind.is_business();
+    let mut m = div().flex().flex_col().gap(px(2.0)).p(px(8.0));
+
+    if is_biz {
         m = m
-            .push(menu_item(pal, icons::STOREFRONT, "Business tools", UiMsg::SelectTab(SidebarTab::BusinessTools), pal.text_primary))
-            .push(menu_item(pal, icons::ADVERTISE, "Advertise", UiMsg::SelectTab(SidebarTab::Advertise), pal.text_primary))
-            .push(menu_item(pal, icons::BROADCAST, "Business broadcast", UiMsg::SelectTab(SidebarTab::Broadcast), pal.text_primary))
-            .push(menu_item(pal, icons::CATALOGUE, "Catalogue", UiMsg::SelectTab(SidebarTab::BusinessTools), pal.text_primary))
-            .push(menu_item(pal, icons::QUICK_REPLY, "Quick replies", UiMsg::SelectTab(SidebarTab::BusinessTools), pal.text_primary))
-            .push(divider(pal));
+            .child(overlay_menu_row(
+                "clm_biz",
+                "icons/business.svg",
+                "Business tools",
+                pal.text_primary,
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    this.show_chat_menu = false;
+                    this.active_tab = SidebarTab::BusinessTools;
+                    cx.notify();
+                }),
+            ))
+            .child(overlay_menu_row(
+                "clm_ads",
+                "icons/advertise.svg",
+                "Advertise",
+                pal.text_primary,
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    this.show_chat_menu = false;
+                    this.active_tab = SidebarTab::Advertise;
+                    cx.notify();
+                }),
+            ))
+            .child(overlay_menu_row(
+                "clm_bcast",
+                "icons/broadcast.svg",
+                "Business broadcast",
+                pal.text_primary,
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    this.show_chat_menu = false;
+                    this.active_tab = SidebarTab::Broadcast;
+                    cx.notify();
+                }),
+            ))
+            .child(
+                div()
+                    .h(px(1.0))
+                    .w_full()
+                    .my(px(4.0))
+                    .bg(pal.border_hairline),
+            );
     }
-    m = m
-        .push(menu_item(pal, icons::COMMUNITIES, "New group", UiMsg::OpenInlineModal(InlineModal::NewGroup), pal.text_primary))
-        .push(menu_item(pal, icons::STAR, "Starred messages", UiMsg::SelectTab(SidebarTab::Starred), pal.text_primary))
-        .push(menu_item(pal, icons::CHECK_ALL, "Mark all as read", UiMsg::MarkAllRead, pal.text_primary))
-        .push(divider(pal))
-        .push(menu_item(pal, icons::LOCK, "Lock app", UiMsg::LockNow, pal.text_primary))
-        .push(menu_item(pal, icons::LOGOUT, "Log out", UiMsg::Logout, pal.danger));
 
-    let card = floating_card(pal, m, 236.0, target_h);
-    container(
-        column![
-            row![horizontal_space().width(Length::Fixed(180.0)), card],
-            vertical_space(),
-        ]
-        .padding([slide_top.max(40.0) as u16, 0]),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+    m = m
+        .child(overlay_menu_row(
+            "clm_new_grp",
+            "icons/communities.svg",
+            "New group",
+            pal.text_primary,
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.show_chat_menu = false;
+                this.open_modal(InlineModal::NewGroup, cx);
+            }),
+        ))
+        .child(overlay_menu_row(
+            "clm_starred",
+            "icons/starred.svg",
+            "Starred messages",
+            pal.text_primary,
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.show_chat_menu = false;
+                this.starred_messages = this.store.list_starred_messages().unwrap_or_default();
+                this.active_tab = SidebarTab::Starred;
+                cx.notify();
+            }),
+        ))
+        .child(overlay_menu_row(
+            "clm_select",
+            "icons/check_all.svg",
+            "Select messages",
+            pal.text_primary,
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.show_chat_menu = false;
+                this.multi_select_mode = !this.multi_select_mode;
+                cx.notify();
+            }),
+        ))
+        .child(overlay_menu_row(
+            "clm_archived",
+            "icons/archive.svg",
+            if app.show_archived {
+                "Back to Chats"
+            } else {
+                "Archived chats"
+            },
+            pal.text_primary,
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.show_chat_menu = false;
+                this.show_archived = !this.show_archived;
+                cx.notify();
+            }),
+        ))
+        .child(overlay_menu_row(
+            "clm_mark_all",
+            "icons/tick_double.svg",
+            "Mark all as read",
+            pal.text_primary,
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.show_chat_menu = false;
+                this.mark_all_local_read();
+                cx.notify();
+            }),
+        ))
+        .child(overlay_menu_row(
+            "clm_settings",
+            "icons/settings.svg",
+            "Settings",
+            pal.text_primary,
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.show_chat_menu = false;
+                this.active_tab = SidebarTab::Settings;
+                cx.notify();
+            }),
+        ))
+        .child(
+            div()
+                .h(px(1.0))
+                .w_full()
+                .my(px(4.0))
+                .bg(pal.border_hairline),
+        )
+        .child(overlay_menu_row(
+            "clm_lock",
+            "icons/lock.svg",
+            "Lock app",
+            pal.text_primary,
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.show_chat_menu = false;
+                if !this.settings.app_lock_hash.is_empty() {
+                    this.app_locked = true;
+                } else {
+                    this.notice_banner =
+                        Some("Set an App Lock passcode in Settings > Privacy first.".into());
+                }
+                cx.notify();
+            }),
+        ))
+        .child(overlay_menu_row(
+            "clm_logout",
+            "icons/logout.svg",
+            "Log out",
+            pal.danger,
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.show_chat_menu = false;
+                this.send_cmd(WaCommand::Logout);
+                cx.notify();
+            }),
+        ));
+
+    let card = div()
+        .id("chat_list_menu_card")
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .w(px(236.0))
+        .rounded(px(12.0))
+        .bg(pal.bg_popover)
+        .border_1()
+        .border_color(pal.border_hairline)
+        .shadow_lg()
+        .child(m);
+
+    div()
+        .id("chat_list_menu_scrim")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.show_chat_menu = false;
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(54.0))
+                .left(px(198.0))
+                .child(canvas_fx::pop_in_overlay(
+                    "clm_pop_anim",
+                    card.into_any_element(),
+                    app.settings.reduced_motion,
+                )),
+        )
+        .into_any_element()
 }
 
-pub fn view_header_menu_overlay<'a>(
+// ============================================================================
+// 2. Conversation Header `⋮` Menu Overlay (`view_header_menu_overlay`)
+// ============================================================================
+
+pub fn render_header_menu_overlay(
+    app: &WaGpuiApp,
     pal: Palette,
-    chat: Option<&ChatRow>,
-    anim: f32,
-) -> Element<'a, UiMsg> {
-    let eased = ease_out_cubic(anim);
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let chat = app
+        .selected_jid
+        .as_ref()
+        .and_then(|j| app.chats.iter().find(|c| &c.jid == j));
     let is_group = chat.is_some_and(|c| c.jid.as_str().ends_with("@g.us"));
     let is_muted = chat.is_some_and(|c| c.muted_until > 0);
     let is_pinned = chat.is_some_and(|c| c.pinned);
     let is_archived = chat.is_some_and(|c| c.archived);
-    let jid = chat.map(|c| c.jid.clone());
+    let is_fav = chat.is_some_and(|c| c.favorite);
+    let is_locked = chat.is_some_and(|c| c.locked);
+    let dis_secs = chat.map(|c| c.disappearing_secs).unwrap_or(0);
+    let jid_opt = chat.map(|c| c.jid.clone());
 
-    let mut m = column![
-        menu_item(
-            pal,
-            icons::CONTACT,
-            if is_group { "Group info" } else { "Contact info" },
-            UiMsg::SetRightDrawer(RightDrawerMode::ContactInfo),
+    let mut m = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .p(px(8.0))
+        .child(overlay_menu_row(
+            "hm_info",
+            "icons/contact.svg",
+            if is_group {
+                "Group info"
+            } else {
+                "Contact info"
+            },
             pal.text_primary,
-        ),
-        menu_item(
             pal,
-            icons::PHOTO,
+            cx.listener(|this, _, _, cx| {
+                this.show_header_menu = false;
+                this.inspected_contact_jid = None;
+                this.right_drawer = RightDrawerMode::ContactInfo;
+                cx.notify();
+            }),
+        ))
+        .child(overlay_menu_row(
+            "hm_media",
+            "icons/photo.svg",
             "Media, links & docs",
-            UiMsg::SetRightDrawer(RightDrawerMode::MediaGallery),
             pal.text_primary,
-        ),
-        menu_item(
             pal,
-            icons::SEARCH,
+            cx.listener(|this, _, _, cx| {
+                this.show_header_menu = false;
+                this.load_gallery(0, cx);
+                cx.notify();
+            }),
+        ))
+        .child(overlay_menu_row(
+            "hm_search",
+            "icons/search.svg",
             "Search in chat",
-            UiMsg::SetRightDrawer(RightDrawerMode::InChatSearch),
             pal.text_primary,
-        ),
-    ]
-    .spacing(2)
-    .padding(8);
-
-    if let Some(j) = jid {
-        m = m
-            .push(menu_item(
-                pal,
-                icons::PIN,
-                if is_pinned { "Unpin chat" } else { "Pin chat" },
-                UiMsg::TogglePinChat(j.clone()),
-                pal.text_primary,
-            ))
-            .push(menu_item(
-                pal,
-                if is_muted { icons::BELL } else { icons::MUTE },
-                if is_muted { "Unmute notifications" } else { "Mute notifications (8h)" },
-                UiMsg::SetChatMuteDuration(
-                    j.clone(),
-                    if is_muted { MuteDuration::Unmute } else { MuteDuration::Hours8 },
-                ),
-                pal.text_primary,
-            ))
-            .push(menu_item(
-                pal,
-                icons::CHATS,
-                if chat.is_some_and(|c| c.unread > 0) {
-                    "Mark as read"
-                } else {
-                    "Mark as unread"
-                },
-                UiMsg::ToggleChatUnread(j.clone()),
-                pal.text_primary,
-            ))
-            .push(menu_item(
-                pal,
-                icons::ARCHIVE,
-                if is_archived { "Unarchive chat" } else { "Archive chat" },
-                UiMsg::ToggleArchiveChat(j),
-                pal.text_primary,
-            ));
-    }
-
-    m = m
-        .push(menu_item(
             pal,
-            icons::CHECK_ALL,
+            cx.listener(|this, _, _, cx| {
+                this.show_header_menu = false;
+                this.right_drawer = RightDrawerMode::InChatSearch;
+                cx.notify();
+            }),
+        ))
+        .child(overlay_menu_row(
+            "hm_select",
+            "icons/check_all.svg",
             "Select messages",
-            UiMsg::ToggleMultiSelectMode,
             pal.text_primary,
-        ))
-        .push(menu_item(
             pal,
-            icons::DOCUMENT,
-            "Export chat (.txt)",
-            UiMsg::ExportActiveChat,
-            pal.text_primary,
-        ))
-        .push(menu_item(pal, icons::CLOSE, "Close chat", UiMsg::CloseChat, pal.text_primary))
-        .push(divider(pal))
-        .push(menu_item(pal, icons::TRASH, "Clear chat", UiMsg::ClearCurrentChat, pal.danger))
-        .push(menu_item(pal, icons::LOGOUT, "Delete chat", UiMsg::DeleteCurrentChat, pal.danger));
+            cx.listener(|this, _, _, cx| {
+                this.show_header_menu = false;
+                this.multi_select_mode = !this.multi_select_mode;
+                cx.notify();
+            }),
+        ));
 
-    let slide_top = 54.0 - (1.0 - eased) * 10.0;
-    let card = floating_card(pal, m, 236.0, 412.0);
-    container(
-        column![
-            row![horizontal_space(), card].padding([slide_top.max(40.0) as u16, 18]),
-            vertical_space(),
-        ],
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+    if let Some(j) = jid_opt {
+        let j_pin = j.clone();
+        let j_mute = j.clone();
+        let j_fav = j.clone();
+        let j_lock = j.clone();
+        let j_arch = j.clone();
+        let j_exp = j.clone();
+        let j_clr = j.clone();
+        let j_del = j.clone();
+        let dis_lbl = crate::types::DisappearingTimer::label_for_seconds(dis_secs);
+        m = m
+            .child(overlay_menu_row(
+                "hm_pin",
+                "icons/pin.svg",
+                if is_pinned { "Unpin chat" } else { "Pin chat" },
+                pal.text_primary,
+                pal,
+                cx.listener(move |this, _, _, cx| {
+                    this.show_header_menu = false;
+                    let next = !is_pinned;
+                    let _ = this.store.set_chat_pinned(&j_pin, next);
+                    if let Some(c) = this.chats.iter_mut().find(|c| c.jid == j_pin) {
+                        c.pinned = next;
+                    }
+                    this.send_cmd(WaCommand::PinChat {
+                        chat_jid: j_pin.clone(),
+                        pinned: next,
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(overlay_menu_row(
+                "hm_mute",
+                if is_muted {
+                    "icons/bell.svg"
+                } else {
+                    "icons/mute.svg"
+                },
+                if is_muted {
+                    "Unmute notifications"
+                } else {
+                    "Mute notifications (8h)"
+                },
+                pal.text_primary,
+                pal,
+                cx.listener(move |this, _, _, cx| {
+                    this.show_header_menu = false;
+                    let until = if is_muted {
+                        None
+                    } else {
+                        Some((crate::ui::app::now_secs() + 8 * 3600) * 1000)
+                    };
+                    let _ = this.store.set_chat_muted_until(&j_mute, until.unwrap_or(0));
+                    if let Some(c) = this.chats.iter_mut().find(|c| c.jid == j_mute) {
+                        c.muted_until = until.unwrap_or(0);
+                    }
+                    this.send_cmd(WaCommand::MuteChat {
+                        chat_jid: j_mute.clone(),
+                        muted_until_ms: until,
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(overlay_menu_row(
+                "hm_dis",
+                "icons/timer.svg",
+                &format!("Disappearing messages: {dis_lbl}"),
+                pal.text_primary,
+                pal,
+                cx.listener(move |this, _, _, cx| {
+                    this.show_header_menu = false;
+                    this.inspected_contact_jid = None;
+                    this.right_drawer = RightDrawerMode::Disappearing;
+                    cx.notify();
+                }),
+            ))
+            .child(overlay_menu_row(
+                "hm_fav",
+                "icons/starred.svg",
+                if is_fav {
+                    "Remove from Favorites"
+                } else {
+                    "Add to Favorites"
+                },
+                pal.text_primary,
+                pal,
+                cx.listener(move |this, _, _, cx| {
+                    this.show_header_menu = false;
+                    this.toggle_chat_favorite(&j_fav, cx);
+                }),
+            ))
+            .child(overlay_menu_row(
+                "hm_lock",
+                "icons/lock.svg",
+                if is_locked {
+                    "Unlock chat"
+                } else {
+                    "Lock chat"
+                },
+                pal.text_primary,
+                pal,
+                cx.listener(move |this, _, _, cx| {
+                    this.show_header_menu = false;
+                    this.toggle_chat_locked(&j_lock, cx);
+                }),
+            ))
+            .child(overlay_menu_row(
+                "hm_arch",
+                "icons/archive.svg",
+                if is_archived {
+                    "Unarchive chat"
+                } else {
+                    "Archive chat"
+                },
+                pal.text_primary,
+                pal,
+                cx.listener(move |this, _, _, cx| {
+                    this.show_header_menu = false;
+                    let next = !is_archived;
+                    let _ = this.store.set_chat_archived(&j_arch, next);
+                    if let Some(c) = this.chats.iter_mut().find(|c| c.jid == j_arch) {
+                        c.archived = next;
+                        this.sidebar_rows = None;
+                    }
+                    this.send_cmd(WaCommand::ArchiveChat {
+                        chat_jid: j_arch.clone(),
+                        archived: next,
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(overlay_menu_row(
+                "hm_export",
+                "icons/document.svg",
+                "Export chat (.txt)",
+                pal.text_primary,
+                pal,
+                cx.listener(move |this, _, _, cx| {
+                    this.show_header_menu = false;
+                    this.export_chat_txt(&j_exp, cx);
+                }),
+            ))
+            .child(overlay_menu_row(
+                "hm_close",
+                "icons/close.svg",
+                "Close chat",
+                pal.text_primary,
+                pal,
+                cx.listener(|this, _, window, cx| this.close_active_chat(window, cx)),
+            ))
+            .child(
+                div()
+                    .h(px(1.0))
+                    .w_full()
+                    .my(px(4.0))
+                    .bg(pal.border_hairline),
+            )
+            .child(overlay_menu_row(
+                "hm_clear",
+                "icons/delete.svg",
+                "Clear chat",
+                pal.danger,
+                pal,
+                cx.listener(move |this, _, _, cx| {
+                    this.show_header_menu = false;
+                    let _ = this.store.clear_chat_messages(&j_clr);
+                    this.messages.clear();
+                    this.message_list_state.reset(0);
+                    this.send_cmd(WaCommand::ClearChat {
+                        chat_jid: j_clr.clone(),
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(overlay_menu_row(
+                "hm_del",
+                "icons/logout.svg",
+                "Delete chat",
+                pal.danger,
+                pal,
+                cx.listener(move |this, _, _, cx| {
+                    this.show_header_menu = false;
+                    let _ = this.store.delete_chat(&j_del);
+                    this.chats.retain(|c| c.jid != j_del);
+                    this.sidebar_rows = None;
+                    this.selected_jid = None;
+                    this.messages.clear();
+                    this.message_list_state.reset(0);
+                    this.send_cmd(WaCommand::DeleteChat {
+                        chat_jid: j_del.clone(),
+                    });
+                    cx.notify();
+                }),
+            ));
+    }
+
+    let card = div()
+        .id("header_menu_card")
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .w(px(252.0))
+        .rounded(px(12.0))
+        .bg(pal.bg_popover)
+        .border_1()
+        .border_color(pal.border_hairline)
+        .shadow_lg()
+        .child(m);
+
+    div()
+        .id("header_menu_scrim")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.show_header_menu = false;
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(54.0))
+                .right(px(18.0))
+                .child(canvas_fx::pop_in_overlay(
+                    "hm_pop_anim",
+                    card.into_any_element(),
+                    app.settings.reduced_motion,
+                )),
+        )
+        .into_any_element()
 }
 
-pub fn view_attach_menu_overlay<'a>(
-    pal: Palette,
-    account_kind: &AccountKind,
-    anim: f32,
-) -> Element<'a, UiMsg> {
-    let eased = ease_out_cubic(anim);
-    let target_h = if account_kind.is_business() { 386.0 } else { 306.0 };
-    let mut items = column![
-        attach_row(pal, icons::DOCUMENT, Color::from_rgb(0.498, 0.400, 1.0), "Document", UiMsg::AttachDocument),
-        attach_row(pal, icons::PHOTO, Color::from_rgb(0.0, 0.482, 0.988), "Photos & videos", UiMsg::AttachPhoto),
-        attach_row(pal, icons::AUDIO, Color::from_rgb(0.976, 0.451, 0.086), "Audio / Voice note", UiMsg::AttachAudio),
-        attach_row(pal, icons::CONTACT, Color::from_rgb(0.0, 0.616, 0.886), "Contact card (vCard)", UiMsg::OpenInlineModal(InlineModal::Contact)),
-        attach_row(pal, icons::POLL, Color::from_rgb(1.0, 0.737, 0.220), "Native Poll", UiMsg::OpenInlineModal(InlineModal::Poll)),
-        attach_row(pal, icons::EVENT, Color::from_rgb(0.925, 0.282, 0.600), "Calendar Event", UiMsg::OpenInlineModal(InlineModal::Event)),
-        attach_row(pal, icons::LOCATION, Color::from_rgb(0.145, 0.765, 0.455), "Location pin", UiMsg::OpenInlineModal(InlineModal::Location)),
-        attach_row(pal, icons::PLUS_CIRCLE, pal.accent, "New WebP sticker", UiMsg::CreateSticker),
-    ]
-    .spacing(2)
-    .padding(8);
+// ============================================================================
+// 3. Attachment Menu Popover (`view_attach_menu_overlay`)
+// ============================================================================
 
-    if account_kind.is_business() {
+pub fn render_attach_popover(
+    app: &WaGpuiApp,
+    pal: Palette,
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let mut items = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(attach_item(
+            "att_photo",
+            "icons/photo.svg",
+            rgb(0x007BFC),
+            "Photos & Videos",
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.pick_attachments(false, true, cx);
+            }),
+        ))
+        .child(attach_item(
+            "att_doc",
+            "icons/document.svg",
+            rgb(0x7F66FF),
+            "Document",
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.pick_attachments(true, false, cx);
+            }),
+        ))
+        .child(attach_item(
+            "att_editor",
+            "icons/sticker.svg",
+            pal.accent,
+            "Image Editor / Sticker Maker",
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.show_attach_menu = false;
+                this.open_image_editor_picker(cx);
+            }),
+        ))
+        .child(attach_item(
+            "att_paste_clip",
+            "icons/copy.svg",
+            rgb(0xF97316),
+            "Paste Clipboard Screenshot",
+            pal,
+            cx.listener(|this, _, window, cx| {
+                this.paste_chat_image(None, window, cx);
+            }),
+        ))
+        .child(attach_item(
+            "att_poll",
+            "icons/poll.svg",
+            rgb(0xFFBC38),
+            "Poll / Quiz",
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.show_attach_menu = false;
+                this.open_modal(InlineModal::Poll, cx);
+            }),
+        ))
+        .child(attach_item(
+            "att_event",
+            "icons/calendar.svg",
+            rgb(0xEC4899),
+            "Event / Sharable Event",
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.show_attach_menu = false;
+                this.open_modal(InlineModal::Event, cx);
+            }),
+        ))
+        .child(attach_item(
+            "att_contact",
+            "icons/contact.svg",
+            rgb(0x009DE2),
+            "Contact vCard",
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.show_attach_menu = false;
+                this.open_modal(InlineModal::Contact, cx);
+            }),
+        ))
+        .child(attach_item(
+            "att_static_loc",
+            "icons/location.svg",
+            rgb(0x25C374),
+            "Location",
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.show_attach_menu = false;
+                this.open_modal(InlineModal::Location, cx);
+            }),
+        ))
+        .child(attach_item(
+            "att_live_loc",
+            "icons/location.svg",
+            rgb(0x14B8A6),
+            "Live Location",
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.show_attach_menu = false;
+                this.send_quick_live_location(cx);
+            }),
+        ))
+        .child(attach_item(
+            "att_sched",
+            "icons/clock.svg",
+            rgb(0x6366F1),
+            "Schedule Message",
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.show_attach_menu = false;
+                this.open_modal(InlineModal::Schedule, cx);
+            }),
+        ))
+        .child(attach_item(
+            "att_ai_reply",
+            "icons/sparkles.svg",
+            rgb(0x3D9EFA),
+            "Smart Reply Suggestions",
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.show_attach_menu = false;
+                this.request_smart_composer_replies(cx);
+            }),
+        ));
+
+    if app.account_kind.is_business() {
         items = items
-            .push(divider(pal))
-            .push(attach_row(pal, icons::CATALOGUE, Color::from_rgb(0.376, 0.647, 0.980), "Catalogue", UiMsg::SelectTab(SidebarTab::BusinessTools)))
-            .push(attach_row(pal, icons::QUICK_REPLY, Color::from_rgb(0.980, 0.800, 0.082), "Quick replies", UiMsg::SelectTab(SidebarTab::BusinessTools)));
+            .child(
+                div()
+                    .h(px(1.0))
+                    .w_full()
+                    .my(px(4.0))
+                    .bg(pal.border_hairline),
+            )
+            .child(attach_item(
+                "att_biz_cat",
+                "icons/catalogue.svg",
+                rgb(0x60A5FA),
+                "Catalogue",
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    this.show_attach_menu = false;
+                    this.active_tab = SidebarTab::BusinessTools;
+                    this.business_sub_tab = crate::ui::app::BusinessSubTab::Catalog;
+                    cx.notify();
+                }),
+            ))
+            .child(attach_item(
+                "att_biz_qr",
+                "icons/power_lab.svg",
+                rgb(0xFACC15),
+                "Quick replies",
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    this.show_attach_menu = false;
+                    this.active_tab = SidebarTab::BusinessTools;
+                    this.business_sub_tab = crate::ui::app::BusinessSubTab::LabelsAndReplies;
+                    cx.notify();
+                }),
+            ));
     }
 
-    let slide_bottom = (1.0 - eased) * 12.0;
-    let card = floating_card(pal, items, 236.0, target_h);
-    container(
-        column![
-            vertical_space(),
-            row![card, horizontal_space()].padding([0, 8]),
-            vertical_space().height(Length::Fixed((12.0 - slide_bottom).max(0.0))),
-        ]
-        .padding([0, 0]),
-    )
-    .padding([0, 0])
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+    div()
+        .absolute()
+        .bottom(px(68.0))
+        .left(px(18.0))
+        .w(px(248.0))
+        .p(px(8.0))
+        .rounded(px(14.0))
+        .bg(pal.bg_popover)
+        .border_1()
+        .border_color(pal.border_hairline)
+        .shadow_lg()
+        .child(items)
+        .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn view_picker_overlay<'a>(
+fn attach_item(
+    id: &'static str,
+    icon: &'static str,
+    dot_col: gpui::Rgba,
+    label: &'static str,
     pal: Palette,
-    mode: PickerMode,
-    search: &'a str,
-    emoji_category: EmojiCategory,
-    emoji_skin_tone: EmojiSkinTone,
-    recent_emojis: &'a [String],
-    reacting_to_msg: Option<&'a MessageId>,
-    gifs_loading: bool,
-    tenor_enabled: bool,
-    gif_results: &'a [CachedGif],
-    gif_error: Option<&'a str>,
-    local_stickers: &'a [LocalSticker],
-    sticker_pack_draft: &'a str,
-    anim: f32,
-) -> Element<'a, UiMsg> {
-    let eased = ease_out_cubic(anim);
-    let body: Element<'a, UiMsg> = match mode {
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(8.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(pal.bg_hover))
+        .on_click(on_click)
+        .child(
+            div()
+                .w(px(28.0))
+                .h(px(28.0))
+                .rounded_full()
+                .bg(canvas_fx::with_alpha(dot_col, 0.16))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(svg().path(icon).size(px(15.0)).text_color(dot_col)),
+        )
+        .child(
+            div()
+                .text_size(px(13.0))
+                .text_color(pal.text_primary)
+                .child(label),
+        )
+        .into_any_element()
+}
+
+// ============================================================================
+// 4. Docked Emoji / GIF / Sticker Picker (`view_picker_overlay`)
+// ============================================================================
+
+pub fn render_docked_picker(
+    app: &WaGpuiApp,
+    target: &crate::types::Jid,
+    mode_selected: PickerMode,
+    browser: &StickerBrowser,
+    width: f32,
+    pal: Palette,
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let panel_width = (width - 20.).clamp(180., 489.);
+    let mut pal = pal;
+    if pal.is_dark {
+        pal.bg_popover = rgb(0x1e1f1f);
+        pal.bg_chrome = rgb(0x161717);
+        pal.border_hairline = rgb(0x383939);
+        pal.text_secondary = rgb(0xababab);
+    }
+    let mut selector = div().flex().items_center().rounded_full().overflow_hidden()
+        .border_1().border_color(pal.border_hairline);
+    for (mode, label, icon) in [
+        (PickerMode::Emoji, "Emoji", Some("icons/emoji.svg")),
+        (PickerMode::Gif, "GIF", None),
+        (PickerMode::Stickers, "Stickers", Some("icons/sticker.svg")),
+    ] {
+        let active = mode_selected == mode;
+        let color = if active { pal.text_primary } else { pal.text_secondary };
+        selector = selector.child(div().id(label).flex().items_center().justify_center()
+            .w(px(62.)).h(px(28.)).cursor_pointer().text_size(px(10.)).text_color(color)
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .when(mode != PickerMode::Emoji, |d| d.border_l_1().border_color(pal.border_hairline))
+            .when(active, |d| d.bg(pal.bg_hover)).hover(|s| s.bg(pal.bg_hover))
+            .child(if let Some(path) = icon { svg().path(path).size(px(17.)).text_color(color).into_any_element() }
+                else { div().child(label).into_any_element() })
+            .on_click(chat_listener(cx, target, move |app, _, window, cx| {
+                app.picker_mode = mode;
+                if mode == PickerMode::Stickers {
+                    window.focus(&gpui::Focusable::focus_handle(app.browser.search.read(cx), cx));
+                }
+                app.refresh_stickers(cx);
+                cx.notify();
+            })));
+    }
+    let tab_row = div().flex_shrink_0().h(px(45.)).flex().items_center().justify_center()
+        .border_t_1().border_color(pal.border_hairline).child(selector);
+
+    let content: AnyElement = match mode_selected {
         PickerMode::Emoji => {
-            let q = search.trim().to_lowercase();
-            let tone = emoji_skin_tone.to_crate();
-            let matched: Vec<String> = if !q.is_empty() {
-                emojis::iter()
-                    .filter(|e| {
-                        e.name().to_lowercase().contains(&q)
-                            || e.shortcodes().any(|s| s.to_lowercase().contains(&q))
-                    })
-                    .map(|e| {
-                        e.with_skin_tone(tone)
-                            .unwrap_or(e)
-                            .as_str()
-                            .to_string()
-                    })
-                    .filter(|s| emoji_sprites::has_sprite(s))
-                    .take(120)
-                    .collect()
-            } else if emoji_category == EmojiCategory::Recents {
-                recent_emojis
-                    .iter()
-                    .filter(|s| emoji_sprites::has_sprite(s))
-                    .take(120)
-                    .cloned()
-                    .collect()
-            } else if let Some(grp) = emoji_category.group() {
-                grp.emojis()
-                    .map(|e| {
-                        e.with_skin_tone(tone)
-                            .unwrap_or(e)
-                            .as_str()
-                            .to_string()
-                    })
-                    .filter(|s| emoji_sprites::has_sprite(s))
-                    .take(120)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            emoji_sprites::warm_batch(matched.iter().map(String::as_str));
-
-            let cat_row = scrollable(
-                row(EmojiCategory::ALL.into_iter().map(|cat| {
-                    let active = cat == emoji_category && q.is_empty();
-                    button(
-                        text(cat.label())
-                            .size(11)
-                            .color(if active { pal.accent } else { pal.text_muted }),
-                    )
-                    .padding([4, 8])
-                    .style(move |_t, s| button::Style {
-                        background: Some(Background::Color(if active {
-                            pal.accent_dim
-                        } else if matches!(s, button::Status::Hovered) {
-                            pal.bg_hover
-                        } else {
-                            Color::TRANSPARENT
-                        })),
-                        text_color: if active { pal.accent } else { pal.text_muted },
-                        border: Border {
-                            radius: 8.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    })
-                    .on_press(UiMsg::SelectEmojiCategory(cat))
-                    .into()
-                }))
-                .spacing(4),
-            )
-            .direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(3).scroller_width(3),
-            ));
-
-            let tone_row = row(EmojiSkinTone::ALL.into_iter().map(|st| {
-                let (r, g, b) = st.swatch_rgb();
-                let active = st == emoji_skin_tone;
-                button(text(" ").size(8))
-                    .width(Length::Fixed(16.0))
-                    .height(Length::Fixed(16.0))
-                    .style(move |_t, _s| button::Style {
-                        background: Some(Background::Color(Color::from_rgb(r, g, b))),
-                        border: Border {
-                            color: if active { pal.text_primary } else { Color::TRANSPARENT },
-                            width: if active { 2.0 } else { 0.0 },
-                            radius: 8.0.into(),
-                        },
-                        ..Default::default()
-                    })
-                    .on_press(UiMsg::SelectEmojiSkinTone(st))
-                    .into()
-            }))
-            .spacing(5)
-            .align_y(Alignment::Center);
-
-            let mut grid = column![].spacing(4).padding([4, 4]);
-            if matched.is_empty() {
-                grid = grid.push(
-                    text("No emojis matched your search.")
-                        .size(12)
-                        .color(pal.text_muted),
-                );
-            } else {
-                for chunk in matched.chunks(10) {
-                    let row_el = row(chunk.iter().map(|e| {
-                        let em_owned = e.clone();
-                        let msg = if let Some(mid) = reacting_to_msg {
-                            UiMsg::ReactToMessage(mid.clone(), em_owned)
-                        } else {
-                            UiMsg::InsertEmoji(em_owned)
-                        };
-                        button(emoji_sprites::render_emoji_cached(e, 24.0))
-                            .padding([5, 6])
-                            .style(move |_t, s| ghost_btn(pal, s))
-                            .on_press(msg)
-                            .into()
-                    }))
-                    .spacing(3);
-                    grid = grid.push(row_el);
-                }
-            }
-            column![
-                row![cat_row].width(Length::Fill),
-                row![
-                    text(if reacting_to_msg.is_some() {
-                        "Pick a reaction"
-                    } else if q.is_empty() {
-                        emoji_category.label()
-                    } else {
-                        "Search results"
-                    })
-                    .size(11)
-                    .color(pal.text_muted),
-                    horizontal_space(),
-                    text("Tone").size(10).color(pal.text_muted),
-                    tone_row,
-                ]
-                .align_y(Alignment::Center)
-                .spacing(8),
-                scrollable(grid).height(Length::Fill),
-            ]
-            .spacing(6)
-            .height(Length::Fill)
-            .into()
-        }
-        PickerMode::Gif => {
-            let local_bar = row![
-                button(
-                    row![
-                        icons::icon(icons::PLUS_CIRCLE, 14.0, pal.on_accent),
-                        text("Pick local GIF / MP4").size(12).color(pal.on_accent),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(6),
-                )
-                .padding([6, 12])
-                .style(move |_t, s| primary_btn(pal, s))
-                .on_press(UiMsg::PickLocalGif),
-                horizontal_space(),
-                button(text("Search").size(12).color(pal.accent))
-                    .padding([6, 12])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::SearchGifs),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(8);
-
-            let content: Element<'a, UiMsg> = if !tenor_enabled {
-                container(
-                    text("Remote GIF search is off in Settings > General (zero third-party mode). You can still send local GIF/MP4 files above.")
-                        .size(12)
-                        .color(pal.text_muted),
-                )
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-                .height(Length::Fill)
-                .padding(12)
-                .into()
-            } else if gifs_loading {
-                container(text("Searching GIFs...").size(13).color(pal.text_muted))
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
-            } else if let Some(err) = gif_error {
-                container(
-                    column![
-                        text(err).size(12).color(pal.text_muted),
-                        button(text("Open Settings > General").size(12).color(pal.accent))
-                            .padding([5, 10])
-                            .style(move |_t, s| ghost_btn(pal, s))
-                            .on_press(UiMsg::SelectTab(SidebarTab::Settings)),
-                    ]
-                    .align_x(Alignment::Center)
-                    .spacing(8),
-                )
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-                .height(Length::Fill)
-                .padding(12)
-                .into()
-            } else if gif_results.is_empty() {
-                container(
-                    text("Type a keyword and press Enter (or click Search) to browse GIFs.")
-                        .size(13)
-                        .color(pal.text_muted),
-                )
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-                .height(Length::Fill)
-                .into()
-            } else {
-                let mut grid = column![].spacing(8).padding(6);
-                let indexed: Vec<(usize, &CachedGif)> = gif_results.iter().enumerate().collect();
-                for chunk in indexed.chunks(3) {
-                    let row_el = row(chunk.iter().map(|(idx, g)| {
-                        button(
-                            image(g.handle.clone())
-                                .width(Length::Fixed(128.0))
-                                .height(Length::Fixed(80.0)),
-                        )
-                        .padding(2)
-                        .style(move |_t, s| ghost_btn(pal, s))
-                        .on_press(UiMsg::SendGifItem(*idx))
-                        .into()
-                    }))
-                    .spacing(8);
-                    grid = grid.push(row_el);
-                }
-                scrollable(grid).height(Length::Fill).into()
-            };
-            column![local_bar, content]
-                .spacing(8)
-                .height(Length::Fill)
-                .into()
-        }
-        PickerMode::Stickers => {
-            let pack_bar = row![
-                text_input("Official WhatsApp Sticker Pack ID...", sticker_pack_draft)
-                    .on_input(UiMsg::StickerPackDraftChanged)
-                    .on_submit(UiMsg::FetchStickerPack)
-                    .padding(6)
-                    .size(11)
-                    .style(move |_t, s| input_style(pal, s)),
-                button(text("Load pack").size(11).color(pal.on_accent))
-                    .padding([6, 10])
-                    .style(move |_t, s| primary_btn(pal, s))
-                    .on_press(UiMsg::FetchStickerPack),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(6);
-
-            let create_tile: Element<'a, UiMsg> = button(
-                column![
-                    icons::icon(icons::PLUS_CIRCLE, 22.0, pal.accent),
-                    text("Create").size(12).color(pal.text_primary),
-                ]
-                .align_x(Alignment::Center)
-                .spacing(6),
-            )
-            .width(Length::Fixed(84.0))
-            .height(Length::Fixed(84.0))
-            .padding(10)
-            .style(move |_t, s| ghost_btn(pal, s))
-            .on_press(UiMsg::CreateSticker)
-            .into();
-
-            let mut tiles: Vec<Element<'a, UiMsg>> = vec![create_tile];
-            for (idx, st) in local_stickers.iter().enumerate() {
-                let tile_btn = button(
-                    image(st.handle.clone())
-                        .width(Length::Fixed(76.0))
-                        .height(Length::Fixed(76.0)),
-                )
-                .padding(4)
-                .style(move |_t, s| ghost_btn(pal, s))
-                .on_press(UiMsg::SendSavedSticker(idx));
-                tiles.push(
-                    mouse_area(tile_btn)
-                        .on_right_press(UiMsg::RemoveSavedSticker(idx))
-                        .into(),
-                );
-            }
-            let mut grid = column![
-                pack_bar,
-                text(format!(
-                    "Favorite stickers ({}) · Right-click to remove",
-                    local_stickers.len()
-                ))
-                .size(11)
-                .color(pal.text_muted),
-            ]
-            .spacing(8)
-            .padding(6);
-            let mut iter = tiles.into_iter();
-            loop {
-                let chunk: Vec<Element<'a, UiMsg>> = iter.by_ref().take(4).collect();
-                if chunk.is_empty() {
-                    break;
-                }
-                grid = grid.push(row(chunk).spacing(8));
-            }
-            scrollable(grid).height(Length::Fill).into()
-        }
-    };
-
-    let tabs = row![
-        picker_tab(pal, "Emoji", PickerMode::Emoji, mode),
-        picker_tab(pal, "GIF", PickerMode::Gif, mode),
-        picker_tab(pal, "Stickers", PickerMode::Stickers, mode),
-    ]
-    .spacing(6);
-
-    let inner = column![
-        text_input("Search emojis, GIFs, or stickers", search)
-            .on_input(UiMsg::PickerSearchChanged)
-            .on_submit(UiMsg::SearchGifs)
-            .padding(8)
-            .style(move |_t, s| input_style(pal, s)),
-        body,
-        container(tabs).center_x(Length::Fill).padding([2, 0]),
-    ]
-    .spacing(8)
-    .padding(12);
-
-    let slide_bottom = (1.0 - eased) * 12.0;
-    let card = floating_card(pal, inner, 456.0, 376.0);
-    container(
-        column![
-            vertical_space(),
-            row![card, horizontal_space()].padding([0, 8]),
-            vertical_space().height(Length::Fixed((12.0 - slide_bottom).max(0.0))),
-        ],
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
-}
-
-/// Floating WhatsApp message reaction bar + context action sheet.
-pub fn view_message_actions_overlay<'a>(
-    pal: Palette,
-    msg: &'a MessageRow,
-    sticker_is_fav: bool,
-    is_business: bool,
-    labels: &'a [BusinessLabel],
-    anchor_x: f32,
-    anchor_y: f32,
-    win_w: f32,
-    win_h: f32,
-) -> Element<'a, UiMsg> {
-    let is_out = matches!(msg.direction, MessageDirection::Outgoing);
-    let quick_emojis = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
-    emoji_sprites::warm_batch(quick_emojis);
-    let mut rx_row = row(quick_emojis.into_iter().map(|em| {
-        let id = msg.id.clone();
-        button(emoji_sprites::render_emoji(em, 22.0))
-            .padding([5, 7])
-            .style(move |_t, s| ghost_btn(pal, s))
-            .on_press(UiMsg::ReactToMessage(id, em.to_string()))
-            .into()
-    }))
-    .spacing(4)
-    .align_y(Alignment::Center);
-    rx_row = rx_row.push(
-        button(icons::icon(icons::PLUS_CIRCLE, 18.0, pal.text_muted))
-            .padding([5, 7])
-            .style(move |_t, s| ghost_btn(pal, s))
-            .on_press(UiMsg::OpenReactionEmojiPicker(msg.id.clone())),
-    );
-    let rx_bar = container(rx_row)
-    .padding([6, 10])
-    .style(move |_| container::Style {
-        background: Some(Background::Color(pal.bg_popover)),
-        border: Border {
-            color: pal.border_subtle,
-            width: 1.0,
-            radius: 22.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
-            offset: Vector::new(0.0, 6.0),
-            blur_radius: 18.0,
-        },
-        ..Default::default()
-    });
-
-    let mut actions = column![
-        menu_item(pal, icons::REPLY, "Reply", UiMsg::BeginReply(msg.id.clone()), pal.text_primary),
-        menu_item(pal, icons::FORWARD, "Forward", UiMsg::OpenForwardModal(msg.id.clone()), pal.text_primary),
-        menu_item(pal, icons::COPY, "Copy text", UiMsg::CopyMessageText(msg.body.clone()), pal.text_primary),
-        menu_item(pal, icons::EDIT, "Select part of text", UiMsg::BeginBubbleTextSelect(msg.id.clone(), msg.body.clone()), pal.text_primary),
-        menu_item(
-            pal,
-            icons::STAR,
-            if msg.starred { "Unstar message" } else { "Star message" },
-            UiMsg::ToggleStarMessage(msg.id.clone()),
-            pal.text_primary,
-        ),
-        row![
-            icons::icon(icons::PIN, 14.0, pal.text_muted),
-            text("Pin:").size(12).color(pal.text_primary),
-            row(PinDurationChoice::ALL.into_iter().map(|d| {
-                let mid = msg.id.clone();
-                button(text(d.label()).size(11).color(pal.accent))
-                    .padding([3, 7])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::PinSpecificMessageWithDuration(mid, d))
-                    .into()
-            }))
-            .spacing(4),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(6)
-        .padding([4, 10]),
-        menu_item(pal, icons::CHECK_ALL, "Select messages", UiMsg::BeginSelectWith(msg.id.clone()), pal.text_primary),
-        menu_item(pal, icons::INFO, "Message info", UiMsg::InspectMessage(msg.id.clone()), pal.text_primary),
-    ]
-    .spacing(2)
-    .padding(8);
-    if is_business && !labels.is_empty() {
-        let mut lbl_row = row![text("Tag:").size(11).color(pal.text_muted)].spacing(4).align_y(Alignment::Center);
-        for lbl in labels.iter().take(4) {
-            let attached = msg.rich.label_ids.iter().any(|id| id == &lbl.id);
-            lbl_row = lbl_row.push(
-                button(text(&lbl.name).size(10).color(if attached { pal.on_accent } else { pal.text_primary }))
-                    .padding([2, 6])
-                    .style(move |_t, s| if attached { primary_btn(pal, s) } else { ghost_btn(pal, s) })
-                    .on_press(UiMsg::ToggleMessageLabel(
-                        msg.chat_jid.as_str().to_string(),
-                        msg.id.as_str().to_string(),
-                        lbl.id.clone(),
-                        !attached,
-                    )),
-            );
-        }
-        actions = actions.push(container(lbl_row).padding([3, 10]));
-    }
-    if msg.chat_jid.as_str().ends_with("@g.us") {
-        actions = actions.push(menu_item(
-            pal,
-            icons::SHIELD_ALERT,
-            "Report to group admins",
-            UiMsg::ReportMessageToGroupAdmins(msg.chat_jid.as_str().to_string(), msg.id.as_str().to_string()),
-            pal.danger,
-        ));
-    }
-
-    if let Some(att) = &msg.media {
-        if att.kind == MediaKind::Sticker {
-            if let Some(sp) = att.local_path.clone().or_else(|| att.thumb_path.clone()) {
-                actions = actions.push(menu_item(
+            let mut cat_row = div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(3.0))
+                .py(px(4.0));
+            for cat in EmojiCategory::ALL {
+                cat_row = cat_row.child(div().flex_shrink_0().child(choice_chip(
+                    SharedString::from(format!("ecat_{}", cat.label())),
+                    cat.label(),
+                    app.emoji_category == cat,
                     pal,
-                    icons::STAR,
-                    if sticker_is_fav {
-                        "Remove from Favorites"
-                    } else {
-                        "Add to Favorites"
-                    },
-                    UiMsg::ToggleFavoriteStickerByPath(sp),
-                    if sticker_is_fav { pal.danger } else { pal.accent },
-                ));
-            }
-        }
-    }
-
-    if !msg.rich.view_once {
-        if let Some(att) = &msg.media {
-        if let Some(lp) = &att.local_path {
-            let fname = att
-                .file_name
-                .clone()
-                .unwrap_or_else(|| format!("whatsapp_{}.bin", att.kind.as_str()));
-            actions = actions.push(menu_item(
-                pal,
-                icons::DOWNLOAD,
-                "Save to file...",
-                UiMsg::SaveMediaAs(lp.clone(), fname),
-                pal.accent,
-            ));
-        } else {
-            actions = actions.push(menu_item(
-                pal,
-                icons::DOWNLOAD,
-                "Download media",
-                UiMsg::RequestDownloadMedia(msg.id.clone()),
-                pal.accent,
-            ));
-        }
-        }
-    }
-
-    if is_out && !msg.deleted && msg.media.is_none() {
-        actions = actions.push(menu_item(
-            pal,
-            icons::EDIT,
-            "Edit message",
-            UiMsg::BeginEditMessage(msg.id.clone()),
-            pal.text_primary,
-        ));
-    }
-
-    actions = actions
-        .push(divider(pal))
-        .push(menu_item(
-            pal,
-            icons::PIN,
-            "Pin for 24 hours",
-            UiMsg::PinMessageWithDuration(msg.id.clone(), PinDurationChoice::Hours24),
-            pal.text_primary,
-        ))
-        .push(menu_item(
-            pal,
-            icons::PIN,
-            "Pin for 30 days",
-            UiMsg::PinMessageWithDuration(msg.id.clone(), PinDurationChoice::Days30),
-            pal.text_primary,
-        ))
-        .push(menu_item(
-            pal,
-            icons::BOOKMARK,
-            if msg.rich.kept { "Unkeep message" } else { "Keep message" },
-            UiMsg::KeepMessageToggle(msg.id.clone(), !msg.rich.kept),
-            pal.text_primary,
-        ))
-        .push(menu_item(
-            pal,
-            icons::SHIELD_ALERT,
-            "Report spam",
-            UiMsg::ReportMessageSpam(msg.id.clone()),
-            pal.danger,
-        ))
-        .push(divider(pal))
-        .push(menu_item(
-            pal,
-            icons::TRASH,
-            "Delete for me",
-            UiMsg::DeleteMessageForMe(msg.id.clone()),
-            pal.danger,
-        ));
-
-    if is_out && !msg.deleted {
-        actions = actions.push(menu_item(
-            pal,
-            icons::TRASH,
-            "Delete for everyone",
-            UiMsg::RevokeMessageForEveryone(msg.id.clone()),
-            pal.danger,
-        ));
-    }
-
-    let menu_card = container(actions)
-        .width(Length::Fixed(236.0))
-        .style(move |_| popover_box(pal));
-
-    let clamped_x = anchor_x.min((win_w - 280.0).max(16.0)).max(16.0);
-    let clamped_y = anchor_y.min((win_h - 440.0).max(16.0)).max(16.0);
-
-    container(
-        column![rx_bar, menu_card]
-            .align_x(Alignment::Start)
-            .spacing(8),
-    )
-    .padding(iced::Padding {
-        top: clamped_y,
-        right: 0.0,
-        bottom: 0.0,
-        left: clamped_x,
-    })
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn view_modal_overlay<'a>(
-    pal: Palette,
-    modal: InlineModal,
-    chats: &'a [ChatRow],
-    poll_q: &'a str,
-    poll_opts: &'a [String],
-    poll_multi: bool,
-    ev_title: &'a str,
-    ev_desc: &'a str,
-    ev_loc: &'a str,
-    ev_time: &'a str,
-    contact_name: &'a str,
-    contact_phone: &'a str,
-    loc_name: &'a str,
-    loc_addr: &'a str,
-    loc_lat: &'a str,
-    loc_lng: &'a str,
-    group_subject: &'a str,
-    group_phones: &'a str,
-    schedule_mins: &'a str,
-    schedule_preview: String,
-    scheduled_for_chat: Vec<ScheduledMessage>,
-) -> Element<'a, UiMsg> {
-    let dialog_body: Element<'a, UiMsg> = match modal {
-        InlineModal::None => column![].into(),
-        InlineModal::Poll => {
-            let mut opts_col = column![].spacing(8);
-            for (idx, opt) in poll_opts.iter().enumerate() {
-                opts_col = opts_col.push(
-                    text_input(&format!("Option {}", idx + 1), opt)
-                        .on_input(move |v| UiMsg::PollOptionChanged(idx, v))
-                        .padding(8)
-                        .style(move |_t, s| input_style(pal, s)),
-                );
-            }
-            column![
-                text("Create Native WhatsApp Poll").size(16).color(pal.text_primary),
-                text_input("Ask a question", poll_q)
-                    .on_input(UiMsg::PollQuestionChanged)
-                    .padding(9)
-                    .style(move |_t, s| input_style(pal, s)),
-                opts_col,
-                row![
-                    button(text("+ Add option").size(12).color(pal.accent))
-                        .padding([6, 10])
-                        .style(move |_t, s| ghost_btn(pal, s))
-                        .on_press(UiMsg::AddPollOption),
-                    horizontal_space(),
-                    button(
-                        text(if poll_multi {
-                            "Multiple answers: ON"
-                        } else {
-                            "Multiple answers: OFF"
-                        })
-                        .size(12)
-                        .color(if poll_multi { pal.accent } else { pal.text_muted }),
-                    )
-                    .padding([6, 10])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::TogglePollMulti),
-                ]
-                .align_y(Alignment::Center),
-                modal_footer(pal, "Send Poll", UiMsg::SubmitPoll),
-            ]
-            .spacing(10)
-            .into()
-        }
-        InlineModal::Event => column![
-            text("Create Calendar Event").size(16).color(pal.text_primary),
-            text_input("Event name", ev_title)
-                .on_input(UiMsg::EventTitleChanged)
-                .padding(9)
-                .style(move |_t, s| input_style(pal, s)),
-            text_input("Description (optional)", ev_desc)
-                .on_input(UiMsg::EventDescChanged)
-                .padding(8)
-                .style(move |_t, s| input_style(pal, s)),
-            row![
-                text_input("Location (optional)", ev_loc)
-                    .on_input(UiMsg::EventLocChanged)
-                    .padding(8)
-                    .style(move |_t, s| input_style(pal, s)),
-                text_input("Hours from now (e.g. 2)", ev_time)
-                    .on_input(UiMsg::EventTimeChanged)
-                    .padding(8)
-                    .style(move |_t, s| input_style(pal, s)),
-            ]
-            .spacing(8),
-            modal_footer(pal, "Send Event", UiMsg::SubmitEvent),
-        ]
-        .spacing(10)
-        .into(),
-        InlineModal::Contact => {
-            let mut quick = row![].spacing(6);
-            for c in chats.iter().filter(|c| !c.jid.as_str().ends_with("@g.us")).take(4) {
-                let n = c.name.clone();
-                let p = c.jid.as_str().split('@').next().unwrap_or("").to_string();
-                quick = quick.push(
-                    button(text(c.name.clone()).size(11).color(pal.text_primary))
-                        .padding([5, 9])
-                        .style(move |_t, s| ghost_btn(pal, s))
-                        .on_press(UiMsg::PickContactQuick(n, p)),
-                );
-            }
-            column![
-                text("Share Contact Card (vCard 3.0)").size(16).color(pal.text_primary),
-                quick,
-                text_input("Contact full name", contact_name)
-                    .on_input(UiMsg::ContactNameChanged)
-                    .padding(8)
-                    .style(move |_t, s| input_style(pal, s)),
-                text_input("Phone with country code (e.g. +62812...)", contact_phone)
-                    .on_input(UiMsg::ContactPhoneChanged)
-                    .on_submit(UiMsg::SubmitContactCard)
-                    .padding(8)
-                    .style(move |_t, s| input_style(pal, s)),
-                modal_footer(pal, "Send Contact", UiMsg::SubmitContactCard),
-            ]
-            .spacing(10)
-            .into()
-        }
-        InlineModal::Location => column![
-            text("Send Location Pin").size(16).color(pal.text_primary),
-            text_input("Place name (optional)", loc_name)
-                .on_input(UiMsg::LocNameChanged)
-                .padding(8)
-                .style(move |_t, s| input_style(pal, s)),
-            text_input("Address (optional)", loc_addr)
-                .on_input(UiMsg::LocAddrChanged)
-                .padding(8)
-                .style(move |_t, s| input_style(pal, s)),
-            row![
-                text_input("Latitude (e.g. -6.2088)", loc_lat)
-                    .on_input(UiMsg::LocLatChanged)
-                    .padding(8)
-                    .style(move |_t, s| input_style(pal, s)),
-                text_input("Longitude (e.g. 106.8456)", loc_lng)
-                    .on_input(UiMsg::LocLngChanged)
-                    .padding(8)
-                    .style(move |_t, s| input_style(pal, s)),
-            ]
-            .spacing(8),
-            modal_footer(pal, "Send Location", UiMsg::SubmitLocation),
-        ]
-        .spacing(10)
-        .into(),
-        InlineModal::NewGroup => column![
-            text("Create New WhatsApp Group").size(16).color(pal.text_primary),
-            text_input("Group subject", group_subject)
-                .on_input(UiMsg::NewGroupSubjectChanged)
-                .padding(9)
-                .style(move |_t, s| input_style(pal, s)),
-            text_input("Member phone numbers (comma-separated, e.g. 62812..., 62813...)", group_phones)
-                .on_input(UiMsg::NewGroupPhonesChanged)
-                .on_submit(UiMsg::SubmitNewGroup)
-                .padding(9)
-                .style(move |_t, s| input_style(pal, s)),
-            modal_footer(pal, "Create Group", UiMsg::SubmitNewGroup),
-        ]
-        .spacing(10)
-        .into(),
-        InlineModal::Forward => {
-            let mut list = column![].spacing(4);
-            for c in chats.iter().take(24) {
-                let target = c.jid.clone();
-                let title = if c.name.contains('@') || c.name.trim().is_empty() {
-                    formatting::format_jid_human(c.jid.as_str())
-                } else {
-                    c.name.clone()
-                };
-                list = list.push(
-                    button(
-                        row![
-                            text(title)
-                                .size(13)
-                                .shaping(text::Shaping::Advanced)
-                                .color(pal.text_primary),
-                            horizontal_space(),
-                            text("Forward").size(11).color(pal.accent),
-                        ]
-                        .align_y(Alignment::Center),
-                    )
-                    .width(Length::Fill)
-                    .padding([8, 10])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::ConfirmForwardToChat(target)),
-                );
-            }
-            column![
-                row![
-                    text("Forward message to...").size(16).color(pal.text_primary),
-                    horizontal_space(),
-                    button(icons::icon(icons::CLOSE, 16.0, pal.text_muted))
-                        .padding(6)
-                        .style(move |_t, s| ghost_btn(pal, s))
-                        .on_press(UiMsg::OpenInlineModal(InlineModal::None)),
-                ]
-                .align_y(Alignment::Center),
-                scrollable(list).height(Length::Fixed(280.0)),
-            ]
-            .spacing(10)
-            .into()
-        }
-        InlineModal::Schedule => {
-            let preset_row = row([("5 min", "5"), ("15 min", "15"), ("30 min", "30"), ("1 hour", "60"), ("3 hours", "180")].into_iter().map(|(lbl, val)| {
-                let active = schedule_mins.trim() == val;
-                button(text(lbl).size(11).color(if active { pal.on_accent } else { pal.text_primary }))
-                    .padding([5, 10])
-                    .style(move |_t, s| button::Style {
-                        background: Some(Background::Color(if active {
-                            pal.accent
-                        } else if matches!(s, button::Status::Hovered) {
-                            pal.bg_hover
-                        } else {
-                            pal.bg_chrome
-                        })),
-                        text_color: if active { pal.on_accent } else { pal.text_primary },
-                        border: Border {
-                            color: if active { pal.accent } else { pal.border_subtle },
-                            width: 1.0,
-                            radius: 10.0.into(),
-                        },
-                        ..Default::default()
-                    })
-                    .on_press(UiMsg::ScheduleMinsChanged(val.to_string()))
-                    .into()
-            }))
-            .spacing(6);
-
-            let mut col = column![
-                row![
-                    icons::icon(icons::CLOCK, 18.0, pal.accent),
-                    text("Schedule message").size(16).color(pal.text_primary),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(8),
-                text("Message will send automatically while RustWisp is running and connected.")
-                    .size(12)
-                    .color(pal.text_muted),
-                container(
-                    text(if schedule_preview.trim().is_empty() {
-                        "Type a message in the chat composer first to schedule it.".to_string()
-                    } else {
-                        schedule_preview
-                    })
-                    .size(13)
-                    .shaping(text::Shaping::Advanced)
-                    .color(pal.text_primary),
-                )
-                .width(Length::Fill)
-                .padding(10)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(pal.bg_card_inner)),
-                    border: Border {
-                        color: pal.border_subtle,
-                        width: 1.0,
-                        radius: 8.0.into(),
-                    },
-                    ..Default::default()
-                }),
-                preset_row,
-                text_input("Delay in minutes (e.g. 30)", schedule_mins)
-                    .on_input(UiMsg::ScheduleMinsChanged)
-                    .on_submit(UiMsg::SubmitScheduledMessage)
-                    .padding(9)
-                    .style(move |_t, s| input_style(pal, s)),
-                modal_footer(pal, "Schedule send", UiMsg::SubmitScheduledMessage),
-            ]
-            .spacing(10);
-
-            if !scheduled_for_chat.is_empty() {
-                let mut qlist = column![text(format!("Queued ({})", scheduled_for_chat.len())).size(12).color(pal.accent)].spacing(6);
-                for item in scheduled_for_chat {
-                    let sid = item.id;
-                    let when = format!(
-                        "{} {}",
-                        formatting::format_date_divider(item.send_at),
-                        formatting::format_local_time(item.send_at)
-                    );
-                    qlist = qlist.push(
-                        row![
-                            column![
-                                text(item.body)
-                                    .size(12)
-                                    .shaping(text::Shaping::Advanced)
-                                    .color(pal.text_primary),
-                                text(when).size(11).color(pal.text_muted),
-                            ]
-                            .spacing(2)
-                            .width(Length::Fill),
-                            button(text("Cancel").size(11).color(pal.danger))
-                                .padding([4, 8])
-                                .style(move |_t, s| ghost_btn(pal, s))
-                                .on_press(UiMsg::CancelScheduledMessage(sid)),
-                        ]
-                        .align_y(Alignment::Center)
-                        .spacing(8),
-                    );
-                }
-                col = col.push(divider(pal)).push(scrollable(qlist).height(Length::Fixed(120.0)));
-            }
-            col.into()
-        }
-    };
-
-    container(
-        container(dialog_body)
-            .width(Length::Fixed(460.0))
-            .padding(20)
-            .style(move |_| popover_box(pal)),
-    )
-    .center_x(Length::Fill)
-    .center_y(Length::Fill)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
-}
-
-/// Full WhatsApp Web Lightbox overlay: sender avatar & timestamp, zoom controls, action toolbar,
-/// live full-screen video player + transport controls, floating circular prev/next arrows,
-/// and clickable bottom photo+video thumbnail filmstrip.
-pub fn view_lightbox_overlay<'a>(
-    pal: Palette,
-    lb: &'a LightboxMedia,
-    sender_avatar: Element<'static, UiMsg>,
-    gallery_thumbs: Vec<(usize, Option<image::Handle>, bool, Option<String>)>,
-    active_video: Option<&'a crate::video_engine::InlineVideoPlayer>,
-    has_prev: bool,
-    has_next: bool,
-    anim: f32,
-) -> Element<'a, UiMsg> {
-    let eased = ease_out_cubic(anim.clamp(0.05, 1.0));
-    let zoom_pad = ((1.0 - eased) * 28.0) as u16;
-    let sub = if lb.time_label.is_empty() {
-        lb.meta_line.clone()
-    } else if lb.meta_line.is_empty() {
-        lb.time_label.clone()
-    } else {
-        format!("{} · {}", lb.time_label, lb.meta_line)
-    };
-
-    let mut actions = row![
-        sender_avatar,
-        column![
-            text(&lb.sender_name)
-                .size(14)
-                .font(iced::Font {
-                    weight: iced::font::Weight::Medium,
-                    ..iced::Font::DEFAULT
-                })
-                .shaping(text::Shaping::Advanced)
-                .color(pal.text_primary),
-            text(sub).size(11).color(pal.text_muted),
-        ]
-        .spacing(2),
-        horizontal_space(),
-    ]
-    .align_y(Alignment::Center)
-    .spacing(6);
-
-    if !lb.is_video {
-        actions = actions
-            .push(
-                button(icons::icon(icons::ZOOM_OUT, 15.0, pal.text_primary))
-                    .padding([4, 10])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::ZoomLightbox(-25)),
-            )
-            .push(
-                button(text(format!("{}%", lb.zoom_pct)).size(11).color(pal.text_muted))
-                    .padding([5, 8])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::ZoomLightbox(0)),
-            )
-            .push(
-                button(icons::icon(icons::ZOOM_IN, 15.0, pal.text_primary))
-                    .padding([4, 10])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::ZoomLightbox(25)),
-            );
-    } else {
-        actions = actions.push(
-            button(text("PiP").size(11).color(pal.accent))
-                .padding([5, 10])
-                .style(move |_t, s| ghost_btn(pal, s))
-                .on_press(UiMsg::ToggleVideoPip),
-        );
-    }
-
-    if let Some(mid) = &lb.message_id {
-        actions = actions
-            .push(
-                button(icons::icon(icons::REPLY, 16.0, pal.text_primary))
-                    .padding(8)
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::LightboxReply(mid.clone())),
-            )
-            .push(
-                button(icons::icon(
-                    icons::STAR,
-                    16.0,
-                    if lb.starred { pal.accent } else { pal.text_primary },
-                ))
-                .padding(8)
-                .style(move |_t, s| ghost_btn(pal, s))
-                .on_press(UiMsg::ToggleStarMessage(mid.clone())),
-            )
-            .push(
-                button(icons::icon(icons::FORWARD, 16.0, pal.text_primary))
-                    .padding(8)
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::LightboxForward(mid.clone())),
-            );
-    }
-
-    if let Some(path) = &lb.open_path {
-        actions = actions.push(
-            button(icons::icon(icons::DOWNLOAD, 16.0, pal.text_primary))
-                .padding(8)
-                .style(move |_t, s| ghost_btn(pal, s))
-                .on_press(UiMsg::SaveMediaAs(path.clone(), lb.file_name.clone())),
-        );
-        actions = actions.push(
-            button(icons::icon(icons::EXTERNAL_OPEN, 16.0, pal.text_primary))
-                .padding(8)
-                .style(move |_t, s| ghost_btn(pal, s))
-                .on_press(UiMsg::OpenMediaFile(path.clone())),
-        );
-    }
-    if lb.is_view_once {
-        actions = actions.push(
-            container(text("1 · View once (closes permanently)").size(11).color(pal.on_accent))
-                .padding([5, 10])
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(pal.accent)),
-                    border: Border { radius: 10.0.into(), ..Default::default() },
-                    ..Default::default()
-                }),
-        );
-    }
-    actions = actions.push(
-        button(icons::icon(icons::CLOSE, 18.0, pal.text_primary))
-            .padding(8)
-            .style(move |_t, s| ghost_btn(pal, s))
-            .on_press(UiMsg::CloseLightbox),
-    );
-
-    let nav_circle = move |svg_b: &'static [u8], msg: UiMsg| {
-        button(
-            container(icons::icon(svg_b, 20.0, pal.text_primary))
-                .center_x(Length::Fixed(38.0))
-                .center_y(Length::Fixed(38.0)),
-        )
-        .padding(0)
-        .style(move |_t, s| button::Style {
-            background: Some(Background::Color(if matches!(s, button::Status::Hovered) {
-                pal.bg_hover
-            } else {
-                Color::from_rgba(0.25, 0.27, 0.29, 0.72)
-            })),
-            text_color: pal.text_primary,
-            border: Border {
-                radius: 19.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .on_press(msg)
-    };
-
-    let center_media_view: Element<'a, UiMsg> = if lb.is_video {
-        let vpath = lb
-            .video_path
-            .clone()
-            .or_else(|| lb.open_path.clone())
-            .unwrap_or_else(|| lb.source_path.clone());
-        let vmid = lb
-            .message_id
-            .clone()
-            .unwrap_or_else(|| MessageId::new(format!("lb-{}", lb.file_name)));
-        let is_playing = active_video.is_some_and(|v| v.playing);
-        let frame_handle = active_video
-            .and_then(|v| v.current_handle().cloned())
-            .unwrap_or_else(|| lb.handle.clone());
-        let pos_s = active_video.map(|v| v.position_secs()).unwrap_or(0);
-        let dur_s = active_video.map(|v| v.duration_secs()).unwrap_or(0);
-        let prog = active_video.map(|v| v.progress()).unwrap_or(0.0);
-        let muted = active_video.is_some_and(|v| v.muted);
-        let vol = active_video.map(|v| v.volume_pct).unwrap_or(100);
-
-        let video_img = image(frame_handle)
-            .content_fit(ContentFit::Contain)
-            .width(Length::Fill)
-            .height(Length::Fill);
-        let clickable_video: Element<'a, UiMsg> = if let Some(err_msg) = &lb.video_error {
-            container(
-                column![
-                    icons::icon(icons::VIDEO, 36.0, pal.text_muted),
-                    text("Inline video playback unavailable")
-                        .size(15)
-                        .color(pal.text_primary),
-                    text(err_msg.as_str()).size(12).color(pal.text_muted),
-                    button(
-                        row![
-                            icons::icon(icons::EXTERNAL_OPEN, 14.0, pal.on_accent),
-                            text("Open in System Player").size(12).color(pal.on_accent),
-                        ]
-                        .align_y(Alignment::Center)
-                        .spacing(6),
-                    )
-                    .padding([8, 16])
-                    .style(move |_t, s| primary_btn(pal, s))
-                    .on_press(UiMsg::OpenMediaFile(vpath.clone())),
-                ]
-                .align_x(Alignment::Center)
-                .spacing(10),
-            )
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .into()
-        } else if is_playing {
-            button(video_img)
-                .padding(0)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(|_t, _s| button::Style::default())
-                .on_press(UiMsg::TogglePlayVideo(vmid.clone(), vpath.clone()))
-                .into()
-        } else {
-            let play_circle = container(icons::icon(icons::PLAY, 28.0, Color::WHITE))
-                .center_x(Length::Fixed(64.0))
-                .center_y(Length::Fixed(64.0))
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.62))),
-                    border: Border {
-                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.30),
-                        width: 1.5,
-                        radius: 32.0.into(),
-                    },
-                    ..Default::default()
-                });
-            button(
-                stack![
-                    video_img,
-                    container(play_circle)
-                        .center_x(Length::Fill)
-                        .center_y(Length::Fill),
-                ]
-                .width(Length::Fill)
-                .height(Length::Fill),
-            )
-            .padding(0)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|_t, _s| button::Style::default())
-            .on_press(UiMsg::TogglePlayVideo(vmid.clone(), vpath.clone()))
-            .into()
-        };
-
-        let transport = container(
-            row![
-                button(
-                    row![
-                        icons::icon(
-                            if is_playing { icons::PAUSE } else { icons::PLAY },
-                            14.0,
-                            pal.on_accent
-                        ),
-                        text(if is_playing { "Pause" } else { "Play" })
-                            .size(12)
-                            .color(pal.on_accent),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(5),
-                )
-                .padding([6, 12])
-                .style(move |_t, s| primary_btn(pal, s))
-                .on_press(UiMsg::TogglePlayVideo(vmid, vpath)),
-                text(format!(
-                    "{:02}:{:02} / {:02}:{:02}",
-                    pos_s / 60,
-                    pos_s % 60,
-                    dur_s / 60,
-                    dur_s % 60
-                ))
-                .size(12)
-                .color(pal.text_muted),
-                slider(0.0_f32..=1.0_f32, prog, UiMsg::SeekVideo)
-                    .step(0.01_f32)
-                    .width(Length::Fill),
-                button(
-                    text(if muted {
-                        "Muted".to_string()
-                    } else {
-                        format!("Vol {vol}%")
-                    })
-                    .size(11)
-                    .color(pal.text_primary),
-                )
-                .padding([5, 8])
-                .style(move |_t, s| ghost_btn(pal, s))
-                .on_press(UiMsg::ToggleVideoMute),
-                slider(0u8..=100u8, if muted { 0 } else { vol }, UiMsg::SetVideoVolume)
-                    .width(Length::Fixed(86.0)),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(10),
-        )
-        .max_width(780.0)
-        .padding([8, 14])
-        .style(move |_| container::Style {
-            background: Some(Background::Color(Color::from_rgba(0.11, 0.12, 0.13, 0.92))),
-            border: Border {
-                color: pal.border_subtle,
-                width: 1.0,
-                radius: 12.0.into(),
-            },
-            ..Default::default()
-        });
-
-        column![
-            container(clickable_video)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-                .width(Length::Fill)
-                .height(Length::Fill),
-            container(transport).center_x(Length::Fill).padding([6, 0]),
-        ]
-        .spacing(8)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-    } else if lb.zoom_pct > 100 {
-        // Never place `Length::Fill` inside a `Direction::Both` scrollable in `iced 0.13`
-        // (unbounded horizontal constraints collapse the child width and make the image vanish).
-        let scale = f32::from(lb.zoom_pct) / 100.0;
-        let (nat_w, nat_h) = if lb.img_w > 0 && lb.img_h > 0 {
-            (lb.img_w as f32, lb.img_h as f32)
-        } else {
-            (900.0, 620.0)
-        };
-        let fit = (900.0 / nat_w).min(620.0 / nat_h).min(1.5);
-        let disp_w = (nat_w * fit * scale).clamp(160.0, 4096.0);
-        let disp_h = (nat_h * fit * scale).clamp(160.0, 4096.0);
-        scrollable(
-            container(
-                image(lb.handle.clone())
-                    .content_fit(ContentFit::Contain)
-                    .width(Length::Fixed(disp_w))
-                    .height(Length::Fixed(disp_h)),
-            )
-            .width(Length::Shrink)
-            .height(Length::Shrink)
-            .padding(24),
-        )
-        .direction(scrollable::Direction::Both {
-            vertical: scrollable::Scrollbar::new().width(6).scroller_width(6),
-            horizontal: scrollable::Scrollbar::new().width(6).scroller_width(6),
-        })
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-    } else if lb.zoom_pct < 100 {
-        let scale = f32::from(lb.zoom_pct).max(25.0) / 100.0;
-        let (nat_w, nat_h) = if lb.img_w > 0 && lb.img_h > 0 {
-            (lb.img_w as f32, lb.img_h as f32)
-        } else {
-            (900.0, 620.0)
-        };
-        let fit = (900.0 / nat_w).min(620.0 / nat_h).min(1.2);
-        let disp_w = (nat_w * fit * scale).max(120.0);
-        let disp_h = (nat_h * fit * scale).max(120.0);
-        container(
-            image(lb.handle.clone())
-                .content_fit(ContentFit::Contain)
-                .width(Length::Fixed(disp_w))
-                .height(Length::Fixed(disp_h)),
-        )
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-    } else {
-        container(
-            image(lb.handle.clone())
-                .content_fit(ContentFit::Contain)
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-    };
-
-    let mut stage = row![]
-        .align_y(Alignment::Center)
-        .spacing(12)
-        .padding([12 + zoom_pad, 20 + zoom_pad]);
-    if has_prev {
-        stage = stage.push(nav_circle(icons::CHEVRON_LEFT, UiMsg::StepLightbox(-1)));
-    }
-    stage = stage.push(center_media_view);
-    if has_next {
-        stage = stage.push(nav_circle(icons::CHEVRON_RIGHT, UiMsg::StepLightbox(1)));
-    }
-
-    let mut main_col = column![
-        container(actions)
-            .width(Length::Fill)
-            .padding([10, 18])
-            .style(move |_| container::Style {
-                background: Some(Background::Color(pal.bg_chrome)),
-                border: Border {
-                    color: pal.border_subtle,
-                    width: 1.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-        container(stage).width(Length::Fill).height(Length::Fill),
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill);
-
-    if !gallery_thumbs.is_empty() {
-        let strip_row = row(gallery_thumbs.into_iter().map(|(idx, maybe_h, is_cur, vid_badge)| {
-            let base_thumb: Element<'a, UiMsg> = if let Some(h) = maybe_h {
-                image(h)
-                    .content_fit(ContentFit::Cover)
-                    .width(Length::Fixed(56.0))
-                    .height(Length::Fixed(56.0))
-                    .into()
-            } else {
-                container(icons::icon(
-                    if vid_badge.is_some() { icons::VIDEO } else { icons::PHOTO },
-                    18.0,
-                    pal.text_muted,
-                ))
-                    .center_x(Length::Fixed(56.0))
-                    .center_y(Length::Fixed(56.0))
-                    .into()
-            };
-            let inner: Element<'a, UiMsg> = if let Some(dur_lbl) = vid_badge {
-                stack![
-                    base_thumb,
-                    container(
-                        container(
-                            row![
-                                icons::icon(icons::VIDEO, 9.0, Color::WHITE),
-                                text(dur_lbl).size(9).color(Color::WHITE),
-                            ]
-                            .align_y(Alignment::Center)
-                            .spacing(2),
-                        )
-                        .padding([1, 4])
-                        .style(|_| container::Style {
-                            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.72))),
-                            border: Border { radius: 4.0.into(), ..Default::default() },
-                            ..Default::default()
-                        })
-                    )
-                    .align_x(Alignment::Start)
-                    .align_y(Alignment::End)
-                    .padding(2)
-                    .width(Length::Fixed(56.0))
-                    .height(Length::Fixed(56.0)),
-                ]
-                .width(Length::Fixed(56.0))
-                .height(Length::Fixed(56.0))
-                .into()
-            } else {
-                base_thumb
-            };
-            button(
-                container(inner)
-                    .width(Length::Fixed(56.0))
-                    .height(Length::Fixed(56.0))
-                    .clip(true)
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.bg_card_inner)),
-                        border: Border {
-                            color: if is_cur { pal.accent } else { pal.border_subtle },
-                            width: if is_cur { 3.0 } else { 1.0 },
-                            radius: 6.0.into(),
-                        },
-                        ..Default::default()
+                    crate::ui::app::chat_listener(cx, target, move |this, _, _, cx| {
+                        this.emoji_category = cat;
+                        cx.notify();
                     }),
-            )
-            .padding(0)
-            .style(|_t, _s| button::Style::default())
-            .on_press(UiMsg::JumpLightboxIndex(idx))
-            .into()
-        }))
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        main_col = main_col.push(
-            container(
-                scrollable(
-                    container(strip_row)
-                        .width(Length::Shrink)
-                        .padding([10, 16]),
-                )
-                    .direction(scrollable::Direction::Horizontal(
-                        scrollable::Scrollbar::new().width(4).scroller_width(4),
+                )));
+            }
+            let mut tone_row = div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .px(px(10.0))
+                .pb(px(4.0));
+            for tone in EmojiSkinTone::ALL {
+                let (r, g, b) = tone.swatch_rgb();
+                let hex =
+                    ((r * 255.0) as u32) << 16 | ((g * 255.0) as u32) << 8 | ((b * 255.0) as u32);
+                tone_row = tone_row.child(
+                    div()
+                        .id(SharedString::from(format!("etone_{:?}", tone)))
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .bg(rgb(hex))
+                        .border_1()
+                        .border_color(if app.emoji_skin_tone == tone {
+                            rgb(0xFFFFFF)
+                        } else {
+                            pal.border_hairline
+                        })
+                        .cursor_pointer()
+                        .on_click(crate::ui::app::chat_listener(
+                            cx,
+                            target,
+                            move |this, _, _, cx| {
+                                this.emoji_skin_tone = tone;
+                                cx.notify();
+                            },
+                        )),
+                );
+            }
+            let mut emoji_list: Vec<String> = if let Some(grp) = app.emoji_category.group() {
+                grp.emojis()
+                    .take(64)
+                    .map(|e| {
+                        e.with_skin_tone(app.emoji_skin_tone.to_crate())
+                            .unwrap_or(e)
+                            .as_str()
+                            .to_string()
+                    })
+                    .collect()
+            } else {
+                app.settings.recent_emojis.clone()
+            };
+            if emoji_list.is_empty() {
+                emoji_list = ["👍", "❤️", "😂", "🙏", "🔥", "😊", "😮", "😢"]
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+            }
+            // FIX FOR 18.2% CPU EMOJI SPIKE: decode the 1.69 MB sprite sheet ONCE for the whole
+            // batch instead of decoding it 64 times synchronously inside the grid loop!
+            emoji_sprites::warm_batch(emoji_list.iter().map(String::as_str));
+            let mut grid = div().flex().flex_row().flex_wrap().gap(px(6.0)).p(px(10.0));
+            for (ix, em) in emoji_list.into_iter().enumerate() {
+                let e_str = em.clone();
+                grid = grid.child(
+                    div()
+                        .id(SharedString::from(format!("pk_em_{ix}")))
+                        .p(px(5.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.bg_hover))
+                        .on_click(crate::ui::app::chat_listener(
+                            cx,
+                            target,
+                            move |this, _, _, cx| {
+                                this.composer_input
+                                    .update(cx, |inp, cx| inp.append_text(&e_str, cx));
+                            },
+                        ))
+                        .child(emoji_sprites::render_emoji_cached_gpui(&em, 24.0)),
+                );
+            }
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .child(super::scrollbar::tags("emoji_categories", cat_row, &browser.emoji_scroll, pal))
+                .child(tone_row)
+                .child(div().id("em_pk_scroll").flex_1().min_h_0().overflow_y_scroll().child(grid))
+                .into_any_element()
+        }
+        PickerMode::Gif => div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(input_wrap(app.gif_search_input.clone(), pal))
+                    .child(primary_btn(
+                        "gif_go",
+                        "Search GIFs",
+                        pal,
+                        crate::ui::app::chat_listener(cx, target, |this, _, _, cx| {
+                            let q = this.gif_search_input.read(cx).value().trim().to_string();
+                            if !q.is_empty() {
+                                this.send_cmd(WaCommand::SearchGifs {
+                                    query: q,
+                                    api_key: this.settings.gif_api_key.clone(),
+                                });
+                            }
+                        }),
                     ))
-                    .width(Length::Shrink),
+                    .child(subtle_btn(
+                        "gif_local",
+                        "Send Local GIF",
+                        pal,
+                        crate::ui::app::chat_listener(cx, target, |this, _, _, cx| {
+                            this.pick_local_gif(cx);
+                        }),
+                    )),
             )
-            .center_x(Length::Fill)
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(pal.bg_chrome)),
-                border: Border {
-                    color: pal.border_subtle,
-                    width: 1.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-        );
-    }
-
-    block_pointer(
-        container(main_col)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(Color::from_rgba(
-                    0.067,
-                    0.075,
-                    0.082,
-                    0.98 * eased,
-                ))),
-                ..Default::default()
-            }),
-    )
+            .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                app.gifs_loaded.iter().enumerate().take(16).map(|(ix, g)| {
+                    let url = g.mp4_url.clone();
+                    subtle_btn(
+                        SharedString::from(format!("gif_snd_{ix}")),
+                        &format!("Send GIF #{}", ix + 1),
+                        pal,
+                        crate::ui::app::chat_listener(cx, target, move |this, _, _, _| {
+                            if let Some(chat_jid) = this.selected_jid.clone() {
+                                this.send_cmd(WaCommand::SendGif {
+                                    local_id: MessageId::new(format!(
+                                        "gif_{}",
+                                        crate::ui::app::now_ms()
+                                    )),
+                                    chat_jid,
+                                    mp4_url: url.clone(),
+                                });
+                            }
+                        }),
+                    )
+                }),
+            ))
+            .into_any_element(),
+        PickerMode::Stickers => sticker_grid(app, target, browser, panel_width, pal, cx),
+    };
+    div()
+        .id("floating_picker")
+        .absolute()
+        .left(px(10.))
+        .bottom(px(70.))
+        .occlude()
+        .flex()
+        .flex_col()
+        .w(px(panel_width))
+        .h(px(490.))
+        .max_h(gpui::relative(0.72))
+        .bg(pal.bg_popover)
+        .border_1()
+        .border_color(pal.border_hairline)
+        .rounded(px(16.))
+        .shadow_lg()
+        .overflow_hidden()
+        .child(content)
+        .child(tab_row)
+        .into_any_element()
 }
 
-/// WhatsApp Web/Desktop-style pure-Rust in-app Document & File Preview overlay
-/// (PDF, DOCX/ODT, XLSX/ODS/CSV, PPTX/ODP, EPUB, ZIP/APK, JSON/Code/Text, Binary Inspector):
-/// - Top bar: sender avatar, `Sender · filename.ext`, timestamp, `Edit` pill dropdown,
-///   Search, Reply, Star, Forward, Download, External Open, and Close.
-/// - Deep charcoal stage with crisp centered document page/sheet/slide.
-/// - Floating bottom-right vertical page-counter + up/down + zoom +/- pill.
-pub fn view_file_preview_overlay<'a>(
+fn sticker_grid(
+    app: &WaGpuiApp,
+    target: &crate::types::Jid,
+    browser: &StickerBrowser,
+    width: f32,
     pal: Palette,
-    fp: &'a crate::file_preview::FilePreviewState,
-    sender_avatar: Element<'static, UiMsg>,
-    motion_phase: f32,
-) -> Element<'a, UiMsg> {
-    use crate::file_preview::{DocAlign, DocBlock, DocParagraph, FilePreviewContent};
-
-    let size_lbl = crate::types::format_file_size(fp.file_size);
-    let header_title = if fp.sender_name.is_empty() {
-        fp.file_name.clone()
-    } else {
-        format!("{} · {}", fp.sender_name, fp.file_name)
-    };
-    let header_sub = if !fp.time_label.is_empty() {
-        fp.time_label.clone()
-    } else if let FilePreviewContent::RichDoc { subtitle, .. } = &fp.content {
-        format!("{subtitle} · {size_lbl}")
-    } else {
-        format!("{} · {size_lbl}", fp.kind_badge)
-    };
-
-    let is_pdf = matches!(fp.content, FilePreviewContent::Pdf { .. });
-    let edit_label = if is_pdf { "Edit PDF" } else { "Actions" };
-
-    let mut top_bar = row![
-        sender_avatar,
-        column![
-            text(header_title)
-                .size(13)
-                .font(iced::Font {
-                    weight: iced::font::Weight::Medium,
-                    ..iced::Font::DEFAULT
-                })
-                .shaping(text::Shaping::Advanced)
-                .color(pal.text_primary),
-            text(header_sub).size(11).color(pal.text_muted),
-        ]
-        .spacing(2),
-        horizontal_space(),
-        // Pill dropdown matching WhatsApp Desktop's "Edit PDF v" pill
-        button(
-            row![
-                icons::icon(icons::EDIT, 14.0, pal.text_primary),
-                text(edit_label).size(12).color(pal.text_primary),
-                icons::icon(icons::CHEVRON_DOWN, 12.0, pal.text_muted),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(6),
-        )
-        .padding([6, 12])
-        .style(move |_t, s| button::Style {
-            background: Some(Background::Color(if fp.show_edit_menu || matches!(s, button::Status::Hovered) {
-                pal.bg_hover
-            } else {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.05)
-            })),
-            text_color: pal.text_primary,
-            border: Border {
-                color: pal.border_subtle,
-                width: 1.0,
-                radius: 16.0.into(),
-            },
-            ..Default::default()
-        })
-        .on_press(UiMsg::ToggleFilePreviewEditMenu),
-        button(icons::icon(
-            icons::SEARCH,
-            16.0,
-            if fp.search_open { pal.accent } else { pal.text_primary },
-        ))
-        .padding(8)
-        .style(move |_t, s| ghost_btn(pal, s))
-        .on_press(UiMsg::ToggleFilePreviewSearch),
-    ]
-    .align_y(Alignment::Center)
-    .spacing(6);
-
-    if let Some(mid) = &fp.message_id {
-        top_bar = top_bar
-            .push(
-                button(icons::icon(icons::REPLY, 16.0, pal.text_primary))
-                    .padding(8)
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::FilePreviewReply(mid.clone())),
-            )
-            .push(
-                button(icons::icon(
-                    icons::STAR,
-                    16.0,
-                    if fp.starred { pal.accent } else { pal.text_primary },
-                ))
-                .padding(8)
-                .style(move |_t, s| ghost_btn(pal, s))
-                .on_press(UiMsg::ToggleStarMessage(mid.clone())),
-            )
-            .push(
-                button(icons::icon(icons::FORWARD, 16.0, pal.text_primary))
-                    .padding(8)
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::FilePreviewForward(mid.clone())),
-            );
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let accent = rgb(0x0085ee);
+    let mut tabs = div().flex().items_center().justify_between().flex_shrink_0().h(px(37.)).px(px(4.));
+    for (category, icon, label) in [
+        (StickerTab::Recent, "icons/clock.svg", "Recent"),
+        (StickerTab::Favorites, "icons/starred.svg", "Favorites"),
+        (StickerTab::Love, "icons/heart.svg", "Love"),
+        (StickerTab::Greetings, "icons/wave.svg", "Greetings"),
+        (StickerTab::Happy, "icons/happy.svg", "Happy"),
+        (StickerTab::Sad, "icons/sad.svg", "Sad"),
+        (StickerTab::Angry, "icons/angry.svg", "Angry"),
+        (StickerTab::Celebrate, "icons/cake.svg", "Celebrate"),
+        (StickerTab::Packs, "icons/plus.svg", "Add pack"),
+    ] {
+        let active = category == browser.tab;
+        tabs = tabs.child(div().id(label).flex().items_center().justify_center()
+            .w(px(24.)).h(px(37.)).cursor_pointer().border_b_2()
+            .border_color(if active { accent } else { pal.bg_popover })
+            .child(svg().path(icon).size(px(19.)).text_color(if active { pal.text_primary } else { pal.text_secondary }))
+            .on_click(chat_listener(cx, target, move |app, _, window, cx| {
+                app.browser.tab = category;
+                app.browser.search.update(cx, |input, cx| input.clear(cx));
+                app.browser.reset_results();
+                if !category.term().is_empty() { app.search_stickers(0, cx); }
+                if category == StickerTab::Packs {
+                    window.focus(&gpui::Focusable::focus_handle(app.sticker_pack_input.read(cx), cx));
+                }
+                app.refresh_stickers(cx);
+                cx.notify();
+            })));
     }
-
-    top_bar = top_bar
-        .push(
-            button(
-                row![
-                    icons::icon(icons::EXTERNAL_OPEN, 14.0, pal.text_primary),
-                    text("Open with...").size(12).color(pal.text_primary),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(6),
-            )
-            .padding([6, 11])
-            .style(move |_t, s| ghost_btn(pal, s))
-            .on_press(UiMsg::OpenMediaFile(fp.path.clone())),
-        )
-        .push(
-            button(icons::icon(icons::DOWNLOAD, 16.0, pal.text_primary))
-                .padding(8)
-                .style(move |_t, s| ghost_btn(pal, s))
-                .on_press(UiMsg::SaveMediaAs(fp.path.clone(), fp.file_name.clone())),
-        )
-        .push(
-            button(icons::icon(icons::CLOSE, 18.0, pal.text_primary))
-                .padding(8)
-                .style(move |_t, s| ghost_btn(pal, s))
-                .on_press(UiMsg::CloseFilePreview),
+    let raw = browser.search.read(cx).value().trim();
+    let query = format!("{} {raw}", browser.tab.term()).trim().to_lowercase();
+    let pack = browser.tab == StickerTab::Packs;
+    let matches = |path: &std::path::Path| query.is_empty() || path.file_stem()
+        .is_some_and(|name| name.to_string_lossy().to_lowercase().contains(&query));
+    let mut indices = Vec::new();
+    if pack {
+        indices.extend(app.loaded_sticker_paths.iter().enumerate().filter_map(|(i, p)| matches(p).then_some(i)));
+    } else {
+        indices.extend(app.synced_stickers.iter().enumerate().filter_map(|(i, s)| {
+            (matches(&s.local_path) && (browser.tab != StickerTab::Favorites || app.favorite_sticker_hashes.contains(&s.filehash))).then_some(i)
+        }));
+    }
+    let create = browser.tab == StickerTab::Recent && query.is_empty();
+    let remote = browser.remote.clone();
+    let total = indices.len() + usize::from(create) + remote.len();
+    let more = browser.more;
+    let mut body = div().flex().flex_col().flex_1().min_h_0().gap(px(9.))
+        .child(tabs)
+        .child(div().flex().items_center().flex_shrink_0().h(px(38.)).px(px(14.)).mx(px(6.)).gap(px(12.))
+            .rounded_full().border_1().border_color(accent).bg(pal.bg_chrome)
+            .child(svg().path("icons/search.svg").size(px(15.)).text_color(pal.text_secondary))
+            .child(div().flex_1().min_w_0().overflow_hidden().child(browser.search.clone()))
+            .when(!raw.is_empty(), |d| d.child(div().id("clear_sticker_search").cursor_pointer()
+                .child(svg().path("icons/close.svg").size(px(16.)).text_color(pal.text_secondary))
+                .on_click(chat_listener(cx, target, |app, _, _, cx| {
+                    app.browser.search.update(cx, |input, cx| input.clear(cx));
+                    app.browser.reset_results();
+                    app.browser.tab = StickerTab::Recent;
+                    app.refresh_stickers(cx);
+                    cx.notify();
+                })))));
+    if browser.loading || browser.status.is_some() {
+        body = body.child(div().px(px(12.)).text_size(px(12.)).text_color(pal.text_secondary)
+            .child(browser.status.clone().unwrap_or_else(|| "Searching GIPHY…".to_owned())));
+    }
+    if pack {
+        body = body.child(
+            div()
+                .flex()
+                .gap(px(6.))
+                .flex_shrink_0()
+                .child(input_wrap(app.sticker_pack_input.clone(), pal))
+                .child(primary_btn(
+                    "stk_pack_dl",
+                    "Load Pack",
+                    pal,
+                    chat_listener(cx, target, |this, _, _, cx| {
+                        let id = this.sticker_pack_input.read(cx).value().trim().to_owned();
+                        if !id.is_empty() {
+                            this.send_cmd(WaCommand::FetchStickerPack {
+                                pack_id: id,
+                                stickers_dir: this.paths.stickers_dir.clone(),
+                            });
+                        }
+                    }),
+                )),
         );
-
-    let q_lower = fp.search_query.trim().to_ascii_lowercase();
-    let body: Element<'a, UiMsg> = match &fp.content {
-        FilePreviewContent::Pdf {
-            page_index,
-            page_count,
-            rendered,
-            loading,
-            error,
-            ..
-        } => {
-            if *loading {
-                // Animated white A4 paper loading skeleton while `hayro` rasterizes off-thread.
-                let pulse = 0.78 + 0.08 * (motion_phase * 4.2).sin();
-                let bar_col = Color::from_rgb(pulse, pulse + 0.02, pulse + 0.04);
-                let sk_bar = move |w_px: f32, h_px: f32| -> Element<'a, UiMsg> {
-                    container(text(""))
-                        .width(Length::Fixed(w_px))
-                        .height(Length::Fixed(h_px))
-                        .style(move |_| container::Style {
-                            background: Some(Background::Color(bar_col)),
-                            border: Border { radius: 4.0.into(), ..Default::default() },
-                            ..Default::default()
-                        })
-                        .into()
-                };
-                let sk_sheet = container(
-                    column![
-                        container(sk_bar(260.0, 20.0)).center_x(Length::Fill),
-                        container(sk_bar(190.0, 14.0)).center_x(Length::Fill),
-                        container(text(""))
-                            .width(Length::Fill)
-                            .height(Length::Fixed(1.5))
-                            .style(|_| container::Style {
-                                background: Some(Background::Color(Color::from_rgb(0.82, 0.84, 0.86))),
-                                ..Default::default()
-                            }),
-                        sk_bar(480.0, 12.0),
-                        sk_bar(540.0, 12.0),
-                        sk_bar(510.0, 12.0),
-                        sk_bar(420.0, 12.0),
-                        container(
-                            column![sk_bar(460.0, 11.0), sk_bar(490.0, 11.0), sk_bar(360.0, 11.0)]
-                                .spacing(10),
-                        )
-                        .width(Length::Fill)
-                        .padding(16)
-                        .style(|_| container::Style {
-                            border: Border {
-                                color: Color::from_rgb(0.84, 0.85, 0.87),
-                                width: 1.0,
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        }),
-                        sk_bar(530.0, 12.0),
-                        sk_bar(495.0, 12.0),
-                        sk_bar(340.0, 12.0),
-                        container(
-                            text(format!(
-                                "Loading PDF page {} / {}...",
-                                page_index + 1,
-                                (*page_count).max(1)
-                            ))
-                            .size(13)
-                            .color(pal.accent),
-                        )
-                        .center_x(Length::Fill)
-                        .padding([12, 0]),
-                    ]
-                    .spacing(14),
-                )
-                .width(Length::Fixed(680.0))
-                .padding([44, 52])
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::WHITE)),
-                    shadow: Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
-                        offset: Vector::new(0.0, 6.0),
-                        blur_radius: 20.0,
-                    },
-                    ..Default::default()
-                });
-                scrollable(container(sk_sheet).width(Length::Fill).center_x(Length::Fill).padding([20, 64]))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
-            } else if let Some((handle, w, h)) = rendered {
-                let page_card = container(
-                    image(handle.clone())
-                        .content_fit(ContentFit::Contain)
-                        .width(Length::Fixed(*w as f32))
-                        .height(Length::Fixed(*h as f32)),
-                )
-                .width(Length::Fixed(*w as f32))
-                .height(Length::Fixed(*h as f32))
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::WHITE)),
-                    shadow: Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
-                        offset: Vector::new(0.0, 6.0),
-                        blur_radius: 20.0,
-                    },
-                    ..Default::default()
-                });
-                // NOTE: Never place `Length::Fill` inside `Direction::Both` (causes 0px horizontal collapse in iced 0.13).
-                if *w <= 1020 {
-                    scrollable(
-                        container(page_card)
-                            .width(Length::Fill)
-                            .center_x(Length::Fill)
-                            .padding([18, 64]),
-                    )
-                    .direction(scrollable::Direction::Vertical(
-                        scrollable::Scrollbar::new().width(6).scroller_width(6),
-                    ))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
-                } else {
-                    scrollable(container(page_card).width(Length::Shrink).padding([18, 64]))
-                        .direction(scrollable::Direction::Both {
-                            vertical: scrollable::Scrollbar::new().width(6).scroller_width(6),
-                            horizontal: scrollable::Scrollbar::new().width(6).scroller_width(6),
-                        })
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .into()
-                }
-            } else {
-                container(
-                    text(error.as_deref().unwrap_or("Unable to render PDF page."))
-                        .size(14)
-                        .color(pal.text_muted),
-                )
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-                .into()
-            }
-        }
-        FilePreviewContent::RichDoc { blocks, .. } => {
-            let ink = Color::from_rgb(0.07, 0.07, 0.08);
-            let rule_col = Color::from_rgb(0.12, 0.12, 0.13);
-            let render_doc_para = |p: &'a DocParagraph| -> Element<'a, UiMsg> {
-                let font = iced::Font {
-                    family: if p.monospace {
-                        iced::font::Family::Monospace
-                    } else {
-                        iced::font::Family::Serif
-                    },
-                    weight: if p.bold {
-                        iced::font::Weight::Bold
-                    } else {
-                        iced::font::Weight::Normal
-                    },
-                    style: if p.italic {
-                        iced::font::Style::Italic
-                    } else {
-                        iced::font::Style::Normal
-                    },
-                    ..iced::Font::DEFAULT
-                };
-                let line_el: Element<'a, UiMsg> = if let Some(ref marker) = p.list_marker {
-                    row![
-                        text(marker)
-                            .size(p.font_size)
-                            .font(font)
-                            .color(ink)
-                            .width(Length::Fixed(22.0)),
-                        text(&p.text)
-                            .size(p.font_size)
-                            .font(font)
-                            .shaping(text::Shaping::Advanced)
-                            .color(ink)
-                            .width(Length::Fill),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Start)
-                    .into()
-                } else {
-                    text(&p.text)
-                        .size(p.font_size)
-                        .font(font)
-                        .shaping(text::Shaping::Advanced)
-                        .color(ink)
-                        .align_x(match p.align {
-                            DocAlign::Center => iced::alignment::Horizontal::Center,
-                            DocAlign::Right => iced::alignment::Horizontal::Right,
-                            DocAlign::Left => iced::alignment::Horizontal::Left,
-                        })
-                        .width(Length::Fill)
-                        .into()
-                };
-                let mut p_col = column![
-                    container(line_el).width(Length::Fill).padding(iced::Padding {
-                        top: 0.0,
-                        right: 0.0,
-                        bottom: 0.0,
-                        left: p.indent_px,
-                    })
-                ]
-                .spacing(4)
-                .width(Length::Fill);
-                if p.bottom_rule {
-                    p_col = p_col.push(
-                        container(text(""))
-                            .width(Length::Fill)
-                            .height(Length::Fixed(1.5))
-                            .style(move |_| container::Style {
-                                background: Some(Background::Color(rule_col)),
-                                ..Default::default()
-                            }),
-                    );
-                }
-                p_col.into()
-            };
-
-            let mut sheet_col = column![].spacing(8).width(Length::Fill);
-            for block in blocks {
-                match block {
-                    DocBlock::Paragraph(p) => {
-                        if !q_lower.is_empty() && !p.text.to_ascii_lowercase().contains(&q_lower) {
-                            continue;
-                        }
-                        sheet_col = sheet_col.push(render_doc_para(p));
+    }
+    if total == 0 && more.is_none() {
+        let label = if browser.loading || browser.status.is_some() { "" }
+            else if pack { "Load a sticker pack by ID" }
+            else if !raw.is_empty() && browser.tab == StickerTab::Recent { "Press Enter to search GIPHY" }
+            else { "No matching stickers" };
+        return body.child(div().flex_1().flex().items_center().justify_center()
+            .text_size(px(13.)).text_color(pal.text_muted).child(label)).into_any_element();
+    }
+    let columns = (((width - 10.) / 78.) as usize).clamp(2, 5);
+    let edge = ((width - 10.) / columns as f32).floor();
+    let cell_height = edge.min(91.);
+    let target = target.clone();
+    let grid = gpui::uniform_list(
+        SharedString::from(format!("stickers_{}_{:?}_{query}", target, browser.tab)),
+        (total + usize::from(more.is_some())).div_ceil(columns),
+        cx.processor(move |app, range: std::ops::Range<usize>, window, cx| {
+            let _timer = crate::profile::Timer::new("sticker_rows");
+            let mut rows = Vec::new();
+            let mut visible = std::collections::HashSet::new();
+            for row in range {
+                let mut line = div().flex().h(px(cell_height));
+                for cell in row * columns..(row + 1) * columns {
+                    if cell == total && let Some(offset) = more {
+                        line = line.child(div().id("more_stickers").w(px(edge)).h(px(cell_height))
+                            .flex().items_center().justify_center().text_color(pal.accent).text_size(px(13.))
+                            .cursor_pointer().child("More").on_click(chat_listener(cx, &target, move |app, _, _, cx| {
+                                app.search_stickers(offset, cx);
+                            })));
+                        break;
                     }
-                    DocBlock::Table { rows } => {
-                        let mut tbl_col = column![].spacing(0).width(Length::Fill);
-                        for r in rows {
-                            if !q_lower.is_empty()
-                                && !r.iter().any(|cell| {
-                                    cell.iter()
-                                        .any(|p| p.text.to_ascii_lowercase().contains(&q_lower))
-                                })
-                            {
-                                continue;
-                            }
-                            let mut tr_row = row![].spacing(0).width(Length::Fill);
-                            for cell in r {
-                                let mut cell_col = column![].spacing(3).width(Length::Fill);
-                                for cp in cell {
-                                    cell_col = cell_col.push(render_doc_para(cp));
-                                }
-                                tr_row = tr_row.push(
-                                    container(cell_col)
-                                        .width(Length::Fill)
-                                        .padding([8, 12])
-                                        .style(move |_| container::Style {
-                                            background: Some(Background::Color(Color::WHITE)),
-                                            border: Border {
-                                                color: rule_col,
-                                                width: 1.0,
-                                                ..Default::default()
-                                            },
-                                            ..Default::default()
-                                        }),
-                                );
-                            }
-                            tbl_col = tbl_col.push(tr_row);
-                        }
-                        sheet_col = sheet_col.push(
-                            container(tbl_col)
-                                .width(Length::Fill)
-                                .padding([6, 0]),
-                        );
-                    }
-                }
-            }
-
-            // Crisp White A4 Microsoft Word paper sheet on dark preview stage.
-            let paper = container(sheet_col)
-                .width(Length::Fixed(816.0))
-                .padding([48, 56])
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::WHITE)),
-                    shadow: Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.48),
-                        offset: Vector::new(0.0, 6.0),
-                        blur_radius: 22.0,
-                    },
-                    ..Default::default()
-                });
-            scrollable(
-                container(paper)
-                    .width(Length::Fill)
-                    .center_x(Length::Fill)
-                    .padding([22, 64]),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-        }
-        FilePreviewContent::Text { lines, monospace, subtitle, .. } => {
-            let font = if *monospace {
-                iced::Font::MONOSPACE
-            } else {
-                iced::Font::DEFAULT
-            };
-            let mut list = column![
-                text(subtitle).size(11).color(pal.text_muted),
-            ]
-            .spacing(if *monospace { 3 } else { 8 });
-            for (idx, line) in lines.iter().enumerate() {
-                if !q_lower.is_empty() && !line.to_ascii_lowercase().contains(&q_lower) {
-                    continue;
-                }
-                if *monospace {
-                    list = list.push(
-                        row![
-                            text(format!("{:>4}", idx + 1))
-                                .size(11)
-                                .font(iced::Font::MONOSPACE)
-                                .color(pal.text_muted)
-                                .width(Length::Fixed(38.0)),
-                            text(line)
-                                .size(12)
-                                .font(font)
-                                .shaping(text::Shaping::Advanced)
-                                .color(pal.text_primary),
-                        ]
-                        .spacing(10),
-                    );
-                } else {
-                    list = list.push(
-                        text(line)
-                            .size(14)
-                            .shaping(text::Shaping::Advanced)
-                            .color(pal.text_primary),
-                    );
-                }
-            }
-            scrollable(
-                container(
-                    container(list)
-                        .max_width(880.0)
-                        .width(Length::Fill)
-                        .padding(24)
-                        .style(move |_| container::Style {
-                            background: Some(Background::Color(pal.bg_list)),
-                            border: Border {
-                                color: pal.border_subtle,
-                                width: 1.0,
-                                radius: 10.0.into(),
-                            },
-                            ..Default::default()
-                        }),
-                )
-                .center_x(Length::Fill)
-                .padding(24),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-        }
-        FilePreviewContent::Spreadsheet { sheets, active_sheet } => {
-            let excel_green = Color::from_rgb(0.129, 0.451, 0.275);
-            let grid_border = Color::from_rgb(0.82, 0.84, 0.86);
-            let hdr_bg = Color::from_rgb(0.945, 0.953, 0.961);
-            let ink = Color::from_rgb(0.09, 0.09, 0.10);
-            let tabs = row(sheets.iter().enumerate().map(|(i, (sname, _))| {
-                let active = i == *active_sheet;
-                button(
-                    text(sname)
-                        .size(12)
-                        .color(if active { Color::WHITE } else { pal.text_primary }),
-                )
-                .padding([6, 12])
-                .style(move |_t, _s| button::Style {
-                    background: Some(Background::Color(if active {
-                        excel_green
-                    } else {
-                        pal.bg_chrome
-                    })),
-                    text_color: if active { Color::WHITE } else { pal.text_primary },
-                    border: Border {
-                        color: if active { excel_green } else { pal.border_subtle },
-                        width: 1.0,
-                        radius: 6.0.into(),
-                    },
-                    ..Default::default()
-                })
-                .on_press(UiMsg::SelectPreviewSheet(i))
-                .into()
-            }))
-            .spacing(6);
-
-            let mut table_col = column![].spacing(0);
-            if let Some((_, rows)) = sheets.get(*active_sheet) {
-                let max_cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-                if max_cols > 0 {
-                    let mut col_hdr = row![
-                        container(text("#").size(11).color(Color::from_rgb(0.42, 0.45, 0.48)))
-                            .center_x(Length::Fixed(42.0))
-                            .padding([6, 4])
-                            .style(move |_| container::Style {
-                                background: Some(Background::Color(hdr_bg)),
-                                border: Border { color: grid_border, width: 0.5, ..Default::default() },
-                                ..Default::default()
-                            })
-                    ]
-                    .spacing(0);
-                    for c_idx in 0..max_cols {
-                        let col_letter = ((b'A' + (c_idx % 26) as u8) as char).to_string();
-                        col_hdr = col_hdr.push(
-                            container(
-                                text(col_letter)
-                                    .size(11)
-                                    .font(iced::Font {
-                                        weight: iced::font::Weight::Bold,
-                                        ..iced::Font::DEFAULT
-                                    })
-                                    .color(Color::from_rgb(0.32, 0.35, 0.38)),
-                            )
-                            .center_x(Length::Fixed(148.0))
-                            .padding([6, 8])
-                            .style(move |_| container::Style {
-                                background: Some(Background::Color(hdr_bg)),
-                                border: Border { color: grid_border, width: 0.5, ..Default::default() },
-                                ..Default::default()
-                            }),
-                        );
-                    }
-                    table_col = table_col.push(col_hdr);
-                }
-                for (r_idx, r) in rows.iter().enumerate() {
-                    if r_idx > 0
-                        && !q_lower.is_empty()
-                        && !r.iter().any(|c| c.to_ascii_lowercase().contains(&q_lower))
-                    {
+                    if cell >= total { break; }
+                    if cell == 0 && create {
+                        line = line.child(div().w(px(edge)).h(px(cell_height)).flex().items_center().justify_center()
+                            .child(div().id("create_sticker").size(px(56.)).rounded(px(16.)).cursor_pointer()
+                                .border_1().border_color(pal.border_hairline).bg(pal.bg_hover)
+                                .flex().flex_col().items_center().justify_center().gap(px(4.))
+                                .text_size(px(10.)).text_color(pal.text_secondary)
+                                .child(svg().path("icons/plus.svg").size(px(17.)).text_color(pal.text_secondary))
+                                .child("Create").on_click(chat_listener(cx, &target, |app, _, _, cx| app.open_image_editor_picker(cx)))));
                         continue;
                     }
-                    let is_hdr = r_idx == 0;
-                    let row_bg = if is_hdr { Color::from_rgb(0.92, 0.96, 0.93) } else { Color::WHITE };
-                    let mut cells = row![
-                        container(text(format!("{}", r_idx + 1)).size(11).color(Color::from_rgb(0.42, 0.45, 0.48)))
-                            .center_x(Length::Fixed(42.0))
-                            .padding([6, 4])
-                            .style(move |_| container::Style {
-                                background: Some(Background::Color(hdr_bg)),
-                                border: Border { color: grid_border, width: 0.5, ..Default::default() },
-                                ..Default::default()
+                    let index = cell - usize::from(create);
+                    let (path, fav) = if let Some(&ix) = indices.get(index) {
+                        if pack {
+                            let Some(p) = app.loaded_sticker_paths.get(ix) else { continue; };
+                            (p, false)
+                        } else {
+                            let Some(s) = app.synced_stickers.get(ix) else { continue; };
+                            (&s.local_path, app.favorite_sticker_hashes.contains(&s.filehash))
+                        }
+                    } else {
+                        let Some(p) = remote.get(index - indices.len()) else { continue; };
+                        (p, false)
+                    };
+                    visible.insert(path.clone());
+                    let missing = app.missing_sticker(path);
+                    let preview = sticker_image(app, path, cell_height - 14., pal);
+                    let send = path.clone();
+                    let show = path.clone();
+                    let jid = target.clone();
+                    let preview_target = jid.clone();
+                    line = line.child(
+                        div()
+                            .id(("sticker_cell", cell))
+                            .relative()
+                            .w(px(edge)).h(px(cell_height))
+                            .rounded(px(9.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.bg_hover))
+                            .child(preview)
+                            .when(fav, |d| {
+                                d.child(
+                                    svg()
+                                        .absolute()
+                                        .top(px(3.))
+                                        .right(px(3.))
+                                        .path("icons/starred.svg")
+                                        .size(px(13.))
+                                        .text_color(pal.accent),
+                                )
                             })
-                    ]
-                    .spacing(0);
-                    for c_idx in 0..max_cols {
-                        let cell = r.get(c_idx).map(String::as_str).unwrap_or("");
-                        cells = cells.push(
-                            container(
-                                text(cell)
-                                    .size(12)
-                                    .font(iced::Font {
-                                        weight: if is_hdr {
-                                            iced::font::Weight::Bold
-                                        } else {
-                                            iced::font::Weight::Normal
-                                        },
-                                        ..iced::Font::DEFAULT
-                                    })
-                                    .shaping(text::Shaping::Advanced)
-                                    .color(ink),
-                            )
-                            .width(Length::Fixed(148.0))
-                            .padding([6, 8])
-                            .style(move |_| container::Style {
-                                background: Some(Background::Color(row_bg)),
-                                border: Border { color: grid_border, width: 0.5, ..Default::default() },
-                                ..Default::default()
-                            }),
-                        );
-                    }
-                    table_col = table_col.push(cells);
-                }
-            }
-            column![
-                container(tabs).padding([10, 20]),
-                scrollable(container(table_col).padding([8, 20]))
-                    .direction(scrollable::Direction::Both {
-                        vertical: scrollable::Scrollbar::new().width(6).scroller_width(6),
-                        horizontal: scrollable::Scrollbar::new().width(6).scroller_width(6),
-                    })
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-        }
-        FilePreviewContent::Slides { slides, active_slide } => {
-            let ink = Color::from_rgb(0.10, 0.11, 0.12);
-            let ppt_accent = Color::from_rgb(0.82, 0.27, 0.15);
-            let slide_card: Element<'a, UiMsg> = if let Some((title, bullets)) = slides.get(*active_slide) {
-                let mut sc = column![
-                    text(title)
-                        .size(24)
-                        .font(iced::Font {
-                            weight: iced::font::Weight::Bold,
-                            ..iced::Font::DEFAULT
-                        })
-                        .shaping(text::Shaping::Advanced)
-                        .color(ink),
-                    container(text(""))
-                        .width(Length::Fixed(72.0))
-                        .height(Length::Fixed(3.0))
-                        .style(move |_| container::Style {
-                            background: Some(Background::Color(ppt_accent)),
-                            ..Default::default()
-                        }),
-                ]
-                .spacing(14);
-                for b in bullets {
-                    sc = sc.push(
-                        text(format!("•  {b}"))
-                            .size(16)
-                            .shaping(text::Shaping::Advanced)
-                            .color(ink),
+                            .on_click(chat_listener(cx, &target, move |this, _, _, cx| {
+                                if missing {
+                                    this.retry_sticker(send.clone(), cx);
+                                } else {
+                                    this.sticker_action(send.clone(), jid.clone(), None, cx);
+                                }
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                chat_listener(cx, &target, move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.preview_sticker(show.clone(), preview_target.clone(), cx);
+                                }),
+                            ),
                     );
                 }
-                container(
-                    column![
-                        scrollable(sc).height(Length::Fill),
-                        container(
-                            text(format!("{} / {}", active_slide + 1, slides.len()))
-                                .size(11)
-                                .color(Color::from_rgb(0.45, 0.47, 0.50)),
-                        )
-                        .width(Length::Fill)
-                        .align_x(Alignment::End),
-                    ]
-                    .spacing(8),
-                )
-                .width(Length::Fixed(860.0))
-                .height(Length::Fixed(490.0))
-                .padding([40, 52])
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::WHITE)),
-                    border: Border {
-                        color: Color::from_rgb(0.85, 0.86, 0.88),
-                        width: 1.0,
-                        radius: 4.0.into(),
-                    },
-                    shadow: Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.48),
-                        offset: Vector::new(0.0, 8.0),
-                        blur_radius: 24.0,
-                    },
-                    ..Default::default()
-                })
-                .into()
-            } else {
-                text("No slides available.").size(14).color(pal.text_muted).into()
-            };
-            container(slide_card)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-                .padding(24)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        }
-        FilePreviewContent::Archive {
-            entries,
-            total_files,
-            total_uncompressed,
-        } => {
-            let mut list = column![
-                text(format!(
-                    "{total_files} entries · {} uncompressed",
-                    crate::types::format_file_size(*total_uncompressed)
-                ))
-                .size(12)
-                .color(pal.text_muted),
-            ]
-            .spacing(4);
-            for (ename, raw_sz, comp_sz) in entries {
-                if !q_lower.is_empty() && !ename.to_ascii_lowercase().contains(&q_lower) {
-                    continue;
-                }
-                list = list.push(
-                    container(
-                        row![
-                            text(ename)
-                                .size(12)
-                                .font(iced::Font::MONOSPACE)
-                                .color(pal.text_primary)
-                                .width(Length::Fill),
-                            text(format!(
-                                "{} ({} packed)",
-                                crate::types::format_file_size(*raw_sz),
-                                crate::types::format_file_size(*comp_sz)
-                            ))
-                            .size(11)
-                            .color(pal.text_muted),
-                        ]
-                        .align_y(Alignment::Center)
-                        .spacing(10),
-                    )
-                    .padding([6, 10])
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.bg_card_inner)),
-                        border: Border { radius: 6.0.into(), ..Default::default() },
-                        ..Default::default()
-                    }),
-                );
+                rows.push(line);
             }
-            scrollable(
-                container(container(list).max_width(820.0).width(Length::Fill))
-                    .center_x(Length::Fill)
-                    .padding(24),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            app.picker_range(&target, visible, window, cx);
+            rows
+        }),
+    )
+    .flex_1()
+    .w_full()
+    .min_h_0();
+    body.child(grid).into_any_element()
+}
+
+fn sticker_image(app: &WaGpuiApp, path: &std::path::Path, edge: f32, pal: Palette) -> AnyElement {
+    let hidden = app.privacy_blur.enabled && app.privacy_blur.blur_media;
+    if !hidden
+        && !app.settings.reduced_motion
+        && let Some(view) = app.anim_cache.surface(path)
+    {
+        return div().size(px(edge)).child(view).into_any_element();
+    }
+    let image = if hidden {
+        app.lookup_blurred_media(path)
+    } else {
+        app.media_images.get(path).cloned()
+    };
+    if let Some(handle) = image {
+        img(handle)
+            .size(px(edge))
+            .object_fit(ObjectFit::Contain)
+            .into_any_element()
+    } else if app.missing_sticker(path) {
+        div()
+            .text_size(px(12.))
+            .text_color(pal.text_muted)
+            .child("Retry")
+            .into_any_element()
+    } else {
+        svg()
+            .path("icons/sticker.svg")
+            .size(px(24.))
+            .text_color(pal.text_muted)
+            .into_any_element()
+    }
+}
+
+// 5. Floating Message Actions & Quick-React Overlay (`view_message_actions_overlay`)
+// ============================================================================
+
+pub fn render_message_actions_overlay(
+    app: &WaGpuiApp,
+    pal: Palette,
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let Some(target_id) = app.message_actions_target.clone() else {
+        return div().into_any_element();
+    };
+    let Some(m) = app.messages.iter().find(|r| r.id == target_id).cloned() else {
+        return div().into_any_element();
+    };
+    let is_out = m.direction == MessageDirection::Outgoing;
+    let mut rx_row = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(4.0))
+        .px(px(10.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(pal.border_hairline);
+    let quick_rx = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+    emoji_sprites::warm_batch(quick_rx);
+    for (idx, em) in quick_rx.iter().enumerate() {
+        let e_str = (*em).to_string();
+        let mid_r = m.id.clone();
+        rx_row = rx_row.child(
+            div()
+                .id(SharedString::from(format!("ma_rx_{idx}")))
+                .p(px(4.0))
+                .rounded_full()
+                .cursor_pointer()
+                .hover(|s| s.bg(pal.bg_hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.send_reaction(&mid_r, &e_str, cx);
+                    this.message_actions_target = None;
+                    cx.notify();
+                }))
+                .child(emoji_sprites::render_emoji_cached_gpui(em, 22.0)),
+        );
+    }
+
+    let mid_rep = m.id.clone();
+    let mid_star = m.id.clone();
+    let mid_fwd = m.id.clone();
+    let body_fwd = m.body.clone();
+    let mid_pin = m.id.clone();
+    let mid_edit = m.id.clone();
+    let body_edit = m.body.clone();
+    let mid_info = m.id.clone();
+    let mid_cmt = m.id.clone();
+    let snd_cmt = m.sender.clone();
+    let mid_sel = m.id.as_str().to_string();
+    let body_copy = m.body.clone();
+    let mid_keep = m.id.clone();
+    let cjid_keep = m.chat_jid.clone();
+    let is_kept = m.rich.kept;
+    let mid_del = m.id.clone();
+    let cjid_del = m.chat_jid.clone();
+    let ts_del = m.ts;
+    let mid_rev = m.id.clone();
+    let cjid_rev = m.chat_jid.clone();
+    let mid_spam = m.id.clone();
+    let cjid_spam = m.chat_jid.clone();
+    let snd_spam = m.sender.clone();
+    let audio_path = m
+        .media
+        .as_ref()
+        .filter(|a| a.kind == MediaKind::Audio)
+        .and_then(|a| a.local_path.clone());
+    let mid_tr = m.id.clone();
+    let first_lbl = app.labels.first().map(|l| l.id.clone());
+    let cjid_lbl = m.chat_jid.clone();
+    let mid_lbl = m.id.clone();
+    let has_media = m.media.is_some();
+    let mid_reup = m.id.clone();
+    let cjid_reup = m.chat_jid.clone();
+
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .p(px(6.0))
+        .child(overlay_menu_row(
+            "ma_reply",
+            "icons/reply.svg",
+            "Reply",
+            pal.text_primary,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                this.start_reply(&mid_rep, cx);
+                this.message_actions_target = None;
+                cx.notify();
+            }),
+        ))
+        .child(overlay_menu_row(
+            "ma_copy",
+            "icons/copy.svg",
+            "Copy text",
+            pal.text_primary,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(formatting::strip_mention_markers(&body_copy));
+                }
+                this.notice_banner = Some("Copied to clipboard.".into());
+                this.message_actions_target = None;
+                cx.notify();
+            }),
+        ))
+        .child(overlay_menu_row(
+            "ma_fwd",
+            "icons/forward.svg",
+            "Forward",
+            pal.text_primary,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                this.message_actions_target = None;
+                this.open_modal_for_msg(
+                    InlineModal::Forward,
+                    mid_fwd.clone(),
+                    body_fwd.clone(),
+                    cx,
+                );
+            }),
+        ))
+        .child(overlay_menu_row(
+            "ma_pin",
+            "icons/pin.svg",
+            "Pin message",
+            pal.text_primary,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                this.message_actions_target = None;
+                this.open_modal_for_msg(
+                    InlineModal::PinDuration,
+                    mid_pin.clone(),
+                    if is_out { "1".into() } else { "0".into() },
+                    cx,
+                );
+            }),
+        ))
+        .child(overlay_menu_row(
+            "ma_star",
+            "icons/starred.svg",
+            if m.starred {
+                "Unstar message"
+            } else {
+                "Star message"
+            },
+            pal.text_primary,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                this.toggle_star(&mid_star, cx);
+                this.message_actions_target = None;
+                cx.notify();
+            }),
+        ))
+        .child(overlay_menu_row(
+            "ma_keep",
+            "icons/lock.svg",
+            if is_kept {
+                "Unkeep message"
+            } else {
+                "Keep message"
+            },
+            pal.text_primary,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                this.send_cmd(WaCommand::KeepMessage {
+                    chat_jid: cjid_keep.clone(),
+                    message_id: mid_keep.clone(),
+                    from_me: is_out,
+                    keep: !is_kept,
+                });
+                this.message_actions_target = None;
+                cx.notify();
+            }),
+        ))
+        .child(overlay_menu_row(
+            "ma_cmt",
+            "icons/chats.svg",
+            "Reply in thread (Comment)",
+            pal.text_primary,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                this.message_actions_target = None;
+                this.open_modal_for_msg(InlineModal::Comment, mid_cmt.clone(), snd_cmt.clone(), cx);
+            }),
+        ))
+        .child(overlay_menu_row(
+            "ma_select",
+            "icons/check_all.svg",
+            "Select messages",
+            pal.text_primary,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                this.toggle_message_selection(&mid_sel, cx);
+                this.message_actions_target = None;
+                cx.notify();
+            }),
+        ))
+        .child(overlay_menu_row(
+            "ma_info",
+            "icons/info.svg",
+            "Message info",
+            pal.text_primary,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                this.open_message_info(mid_info.clone(), cx);
+                this.message_actions_target = None;
+                cx.notify();
+            }),
+        ));
+
+    if has_media {
+        list = list.child(overlay_menu_row(
+            "ma_reup",
+            "icons/download.svg",
+            "Request media re-upload",
+            pal.text_primary,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                this.send_cmd(WaCommand::RequestMediaReupload {
+                    chat_jid: cjid_reup.clone(),
+                    message_id: mid_reup.clone(),
+                    from_me: is_out,
+                });
+                this.message_actions_target = None;
+                this.notice_banner = Some("Requested media re-upload from sender…".into());
+                cx.notify();
+            }),
+        ));
+    }
+
+    if let Some(ap) = audio_path {
+        list = list.child(overlay_menu_row(
+            "ma_tr",
+            "icons/mic.svg",
+            "Transcribe voice note (Whisper)",
+            pal.accent,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                this.send_cmd(WaCommand::TranscribeVoiceNote {
+                    message_id: mid_tr.clone(),
+                    path: ap.clone(),
+                    whisper_cli: this.settings.whisper_cli_path.clone(),
+                });
+                this.message_actions_target = None;
+                cx.notify();
+            }),
+        ));
+    }
+    if let Some(lid) = first_lbl {
+        list = list.child(overlay_menu_row(
+            "ma_lbl",
+            "icons/label_tag.svg",
+            "Attach Business Label",
+            pal.text_primary,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                this.send_cmd(WaCommand::SetMessageLabel {
+                    chat_jid: cjid_lbl.as_str().to_string(),
+                    message_id: mid_lbl.as_str().to_string(),
+                    label_id: lid.clone(),
+                    attached: true,
+                });
+                this.message_actions_target = None;
+                cx.notify();
+            }),
+        ));
+    }
+    if is_out {
+        list = list.child(overlay_menu_row(
+            "ma_edit",
+            "icons/edit.svg",
+            "Edit message",
+            pal.text_primary,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                this.message_actions_target = None;
+                this.open_modal_for_msg(
+                    InlineModal::EditMessage,
+                    mid_edit.clone(),
+                    body_edit.clone(),
+                    cx,
+                );
+            }),
+        ));
+    }
+    list = list
+        .child(
+            div()
+                .h(px(1.0))
+                .w_full()
+                .my(px(4.0))
+                .bg(pal.border_hairline),
+        )
+        .child(overlay_menu_row(
+            "ma_del_me",
+            "icons/delete.svg",
+            "Delete for me",
+            pal.danger,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                let _ = this.store.delete_message_local(&mid_del);
+                this.messages.retain(|r| r.id != mid_del);
+                this.message_list_state.reset(this.messages.len());
+                this.send_cmd(WaCommand::DeleteMessageForMe {
+                    chat_jid: cjid_del.clone(),
+                    message_id: mid_del.clone(),
+                    from_me: is_out,
+                    ts: ts_del,
+                });
+                this.message_actions_target = None;
+                cx.notify();
+            }),
+        ));
+    if is_out {
+        list = list.child(overlay_menu_row(
+            "ma_del_all",
+            "icons/delete.svg",
+            "Delete for everyone",
+            pal.danger,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                let _ = this.store.mark_message_deleted(&mid_rev);
+                if let Some(r) = this.messages.iter_mut().find(|r| r.id == mid_rev) {
+                    r.deleted = true;
+                }
+                this.send_cmd(WaCommand::RevokeMessage {
+                    chat_jid: cjid_rev.clone(),
+                    message_id: mid_rev.clone(),
+                });
+                this.message_actions_target = None;
+                cx.notify();
+            }),
+        ));
+    } else {
+        list = list.child(overlay_menu_row(
+            "ma_spam",
+            "icons/shield_alert.svg",
+            "Report spam",
+            pal.danger,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                this.send_cmd(WaCommand::ReportSpam {
+                    chat_jid: cjid_spam.clone(),
+                    message_id: mid_spam.clone(),
+                    ts: ts_del.max(0) as u64,
+                    sender_jid: Some(snd_spam.clone()),
+                });
+                this.message_actions_target = None;
+                cx.notify();
+            }),
+        ));
+    }
+
+    let card = div()
+        .id("msg_actions_card")
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .w(px(268.0))
+        .rounded(px(14.0))
+        .bg(pal.bg_popover)
+        .border_1()
+        .border_color(pal.border_hairline)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .child(rx_row)
+        .child(list);
+
+    div()
+        .id("msg_actions_scrim")
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x00000044))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.message_actions_target = None;
+                cx.notify();
+            }),
+        )
+        .child(canvas_fx::pop_in_overlay(
+            "ma_pop_anim",
+            card.into_any_element(),
+            app.settings.reduced_motion,
+        ))
+        .into_any_element()
+}
+
+// ============================================================================
+// 6. Full-Screen Lightbox + Bottom Media Filmstrip + Video Controls (`view_lightbox_overlay`)
+// ============================================================================
+
+fn thumbnail_scroll(
+    id: &'static str,
+    index: usize,
+    count: usize,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> gpui::ScrollHandle {
+    let state = window.use_keyed_state(id, cx, |_, _| {
+        (gpui::ScrollHandle::new(), std::cell::Cell::new(None))
+    });
+    let (handle, previous) = state.read(cx);
+    let selection = Some((index, count, window.viewport_size().width));
+    let last = previous.replace(selection);
+    if last != selection && index < count {
+        handle.scroll_to_item(index);
+        // On the first prepaint GPUI has not yet recorded the track's bounds or overflow axis.
+        if last.map(|s| s.2) != selection.map(|s| s.2) {
+            let scroll = handle.clone();
+            let view = window.current_view();
+            window.on_next_frame(move |_, cx| {
+                scroll.scroll_to_item(index);
+                cx.notify(view);
+            });
         }
+    }
+    handle.clone()
+}
+
+pub fn render_lightbox_overlay(
+    app: &WaGpuiApp,
+    window: &mut Window,
+    pal: Palette,
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let Some(path) = app.lightbox_path.as_ref() else {
+        return div().into_any_element();
+    };
+    let zoom = app.lightbox_view.zoom;
+    let is_video = app.lightbox_video_player.is_some();
+    let frame = app
+        .lightbox_video_player
+        .as_ref()
+        .and_then(|v| v.current_handle().cloned())
+        .or_else(|| app.media_images.get(path).cloned());
+
+    // Collect gallery media from active chat for prev/next & bottom filmstrip
+    let source = if app.right_drawer == RightDrawerMode::MediaGallery {
+        &app.gallery
+    } else { &app.messages };
+    let gallery: Vec<_> = source.iter()
+        .filter(|m| !m.deleted && !m.rich.view_once && !m.rich.view_once_opened && !m.rich.view_once_unavailable)
+        .filter_map(|m| {
+            let att = m.media.as_ref()?;
+            if matches!(att.kind, MediaKind::Image | MediaKind::Video | MediaKind::Gif) {
+                Some((&m.id, att.local_path.as_ref()?, att))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let cur_ix = gallery.iter().position(|&(id, _, _)| Some(id) == app.lightbox_msg_id.as_ref())
+        .or_else(|| gallery.iter().position(|&(_, p, _)| p == path));
+    let prev_item = cur_ix
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| gallery.get(i))
+        .map(|&(id, p, _)| (id.clone(), p.clone()));
+    let next_item = cur_ix.and_then(|i| gallery.get(i + 1))
+        .map(|&(id, p, _)| (id.clone(), p.clone()));
+
+    let msg_opt = app
+        .lightbox_msg_id
+        .as_ref()
+        .and_then(|id| source.iter().find(|m| &m.id == id));
+    let sender_label = msg_opt
+        .map(|m| app.resolve_contact_label(&m.sender))
+        .unwrap_or_else(|| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Media")
+                .to_string()
+        });
+    let time_label = msg_opt
+        .map(|m| formatting::format_chat_list_time(m.ts))
+        .unwrap_or_default();
+    let is_starred = msg_opt.is_some_and(|m| m.starred);
+    let caption = msg_opt.map(|m| m.body.clone()).unwrap_or_default();
+    let path_save = path.clone();
+    let path_open = path.clone();
+
+    let mut top_actions = div().flex().flex_wrap().items_center().gap(px(6.0));
+    if !is_video {
+        top_actions = top_actions
+            .child(subtle_btn(
+                "lb_zoom_out",
+                "-",
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    this.lightbox_view.zoom_to(this.lightbox_view.zoom - 0.25, [0.; 2]);
+                    cx.notify();
+                }),
+            ))
+            .child(
+                div()
+                    .id("lb_zoom_reset")
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(0xFFFFFF))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.lightbox_view = Default::default();
+                        cx.notify();
+                    }))
+                    .child(format!("{:.0}%", zoom * 100.)),
+            )
+            .child(subtle_btn(
+                "lb_zoom_in",
+                "+",
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    this.lightbox_view.zoom_to(this.lightbox_view.zoom + 0.25, [0.; 2]);
+                    cx.notify();
+                }),
+            ));
+    } else {
+        top_actions = top_actions.child(subtle_btn(
+            "lb_to_pip",
+            "PiP",
+            pal,
+            cx.listener(|this, _, _, cx| {
+                if let Some(vp) = this.lightbox_video_player.take() {
+                    this.video_pip_player = Some(vp);
+                    this.lightbox_path = None;
+                    this.ensure_motion_loop_if_needed(cx);
+                    cx.notify();
+                }
+            }),
+        ));
+    }
+
+    if let Some(mid) = app.lightbox_msg_id.clone() {
+        let m_rep = mid.clone();
+        let m_star = mid.clone();
+        let m_fwd = mid.clone();
+        let cap_fwd = caption.clone();
+        top_actions = top_actions
+            .child(subtle_btn(
+                "lb_reply",
+                "Reply",
+                pal,
+                cx.listener(move |this, _, _, cx| {
+                    this.lightbox_path = None;
+                    this.lightbox_video_player = None;
+                    this.start_reply(&m_rep, cx);
+                }),
+            ))
+            .child(subtle_btn(
+                "lb_star",
+                if is_starred { "Unstar" } else { "Star" },
+                pal,
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_star(&m_star, cx);
+                }),
+            ))
+            .child(subtle_btn(
+                "lb_fwd",
+                "Forward",
+                pal,
+                cx.listener(move |this, _, _, cx| {
+                    this.lightbox_path = None;
+                    this.lightbox_video_player = None;
+                    this.open_modal_for_msg(
+                        InlineModal::Forward,
+                        m_fwd.clone(),
+                        cap_fwd.clone(),
+                        cx,
+                    );
+                }),
+            ));
+    }
+
+    top_actions = top_actions
+        .child(subtle_btn(
+            "lb_save_as",
+            "Save As",
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                let fname = path_save
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("media");
+                if let Some(dest) = rfd::FileDialog::new().set_file_name(fname).save_file() {
+                    if std::fs::copy(&path_save, &dest).is_ok() {
+                        this.notice_banner = Some(format!("Saved to {}", dest.display()));
+                        cx.notify();
+                    }
+                }
+            }),
+        ))
+        .child(subtle_btn(
+            "lb_open_os",
+            "Open",
+            pal,
+            cx.listener(move |_, _, _, _| {
+                let _ = media_cache::open_in_os(&path_open);
+            }),
+        ))
+        .child(
+            div()
+                .id("lb_close")
+                .p(px(8.0))
+                .rounded_full()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xFFFFFF22)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.lightbox_path = None;
+                    this.lightbox_msg_id = None;
+                    this.lightbox_video_player = None;
+                    cx.notify();
+                }))
+                .child(
+                    svg()
+                        .path("icons/close.svg")
+                        .size(px(20.0))
+                        .text_color(rgb(0xFFFFFF)),
+                ),
+        );
+
+    let video_bar: Option<AnyElement> = app.lightbox_video_player.as_ref().map(|vp| {
+        let pos = vp.position_secs();
+        let dur = vp.duration_secs();
+        let playing = vp.playing;
+        let muted = vp.muted;
+        let prog = vp.progress().clamp(0.0, 1.0);
+        let mut scrub = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .flex_1()
+            .h(px(18.0));
+        for seg in 0..24usize {
+            let frac = (seg as f32 + 0.5) / 24.0;
+            let active = frac <= prog;
+            scrub = scrub.child(
+                div()
+                    .id(SharedString::from(format!("lb_vscr_{seg}")))
+                    .flex_1()
+                    .h(px(5.0))
+                    .rounded(px(2.0))
+                    .bg(if active { pal.accent } else { rgba(0xFFFFFF38) })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(v) = this.lightbox_video_player.as_mut() {
+                            v.seek_fraction(frac);
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .w(px(640.0))
+            .px(px(14.0))
+            .py(px(8.0))
+            .rounded(px(12.0))
+            .bg(rgba(0x161717DD))
+            .child(primary_btn(
+                "lb_vplay",
+                if playing { "Pause" } else { "Play" },
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(v) = this.lightbox_video_player.as_mut() {
+                        v.toggle_play();
+                    }
+                    this.ensure_motion_loop_if_needed(cx);
+                    cx.notify();
+                }),
+            ))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(0xFFFFFF))
+                    .child(format!(
+                        "{:02}:{:02} / {:02}:{:02}",
+                        pos / 60,
+                        pos % 60,
+                        dur / 60,
+                        dur % 60
+                    )),
+            )
+            .child(scrub)
+            .child(subtle_btn(
+                "lb_vmute",
+                if muted { "Unmute" } else { "Mute" },
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(v) = this.lightbox_video_player.as_mut() {
+                        v.toggle_mute();
+                    }
+                    cx.notify();
+                }),
+            ))
+            .into_any_element()
+    });
+
+    // Bottom Media Filmstrip
+    let handle = thumbnail_scroll("lightbox-strip-scroll", cur_ix.unwrap_or(0), gallery.len(), window, cx);
+    let mut filmstrip = div()
+        .id("lb_strip")
+        .track_scroll(&handle)
+        .overflow_x_scroll()
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .w_full()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(16.0))
+        .py(px(10.0))
+        .bg(rgba(0x0B0C0DD9));
+    for (ix, &(mid, gpath, attachment)) in gallery.iter().enumerate() {
+        let is_cur = Some(ix) == cur_ix;
+        let thumb = attachment.thumb_path.as_ref().and_then(|p| app.media_images.get(p))
+            .or_else(|| app.media_images.get(gpath)).cloned();
+        let gp_c = gpath.clone();
+        let mid_c = mid.clone();
+        filmstrip = filmstrip.child(
+            div()
+                .id(SharedString::from(format!("lb_fs_{ix}")))
+                .size(px(60.))
+                .flex_shrink_0()
+                .rounded(px(6.0))
+                .overflow_hidden()
+                .border_2()
+                .border_color(if is_cur { pal.accent } else { rgba(0xFFFFFF22) })
+                .bg(pal.bg_card_inner)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_lightbox(gp_c.clone(), mid_c.clone(), cx);
+                }))
+                .child(if let Some(h) = thumb {
+                    img(h)
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element()
+                } else {
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(0xCCCCCC))
+                        .child(attachment.extension_badge())
+                        .into_any_element()
+                }),
+        );
+    }
+
+    div()
+        .id("lightbox_scrim")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .overflow_hidden()
+        .bg(rgba(0x000000F0))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .px(px(20.0))
+                .py(px(12.0))
+                .bg(rgba(0x0B0C0DD9))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(14.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(0xFFFFFF))
+                                .child(sender_label),
+                        )
+                        .when(!time_label.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(0x9BA7B0))
+                                    .child(time_label),
+                            )
+                        }),
+                )
+                .child(top_actions),
+        )
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(match frame {
+                    Some(h) if !is_video => photo::render(h, app.lightbox_view, cx),
+                    Some(h) => img(h).size_full().object_fit(ObjectFit::Contain).into_any_element(),
+                    None => div().text_size(px(14.)).text_color(rgb(0xAAAAAA))
+                        .child("Decoding media…").into_any_element(),
+                })
+                .when_some(prev_item, |d, (pm, pp)| {
+                    d.child(
+                        div()
+                            .id("lb_prev")
+                            .absolute()
+                            .block_mouse_except_scroll()
+                            .left(px(20.0))
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .rounded_full()
+                            .bg(rgba(0x2A2D2DB8))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.bg_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_lightbox(pp.clone(), pm.clone(), cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path("icons/chevron_left.svg")
+                                    .size(px(20.0))
+                                    .text_color(rgb(0xFFFFFF)),
+                            ),
+                    )
+                })
+                .when_some(next_item, |d, (nm, np)| {
+                    d.child(
+                        div()
+                            .id("lb_next")
+                            .absolute()
+                            .block_mouse_except_scroll()
+                            .right(px(20.0))
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .rounded_full()
+                            .bg(rgba(0x2A2D2DB8))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.bg_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_lightbox(np.clone(), nm.clone(), cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path("icons/chevron_right.svg")
+                                    .size(px(20.0))
+                                    .text_color(rgb(0xFFFFFF)),
+                            ),
+                    )
+                })
+        )
+        .when(!caption.trim().is_empty(), |d| {
+            d.child(
+                div().id("lb_caption").max_h(px(104.)).overflow_y_scroll()
+                    .flex_shrink_0().text_center().px(px(24.)).py(px(10.))
+                    .text_size(px(13.5)).text_color(rgb(0xF1F2F3))
+                    .child(formatting::strip_mention_markers(&caption)),
+            )
+        })
+        .when_some(video_bar, |d, vb| d.child(div().flex().justify_center().flex_shrink_0().child(vb)))
+        .when(gallery.len() > 1, |d| d.child(filmstrip))
+        .into_any_element()
+}
+
+// ============================================================================
+// 7. Full Multi-Format Document Preview Overlay (`view_file_preview_overlay`)
+// ============================================================================
+
+pub fn render_file_preview_overlay(
+    app: &WaGpuiApp,
+    window: &mut Window,
+    pal: Palette,
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let Some(fp) = app.file_preview.as_ref() else {
+        return div().into_any_element();
+    };
+    let q_lower = fp.search_query.trim().to_lowercase();
+    let is_pdf = matches!(fp.content, FilePreviewContent::Pdf(_));
+    let size_lbl = crate::types::format_file_size(fp.file_size);
+    let badge_col = file_badge_color(&fp.kind_badge);
+    let available = (f32::from(window.viewport_size().width) - 40.).max(1.);
+
+    let body: AnyElement = match &fp.content {
+        FilePreviewContent::Loading => div()
+            .text_color(rgb(0xffffff))
+            .child(canvas_fx::skeleton_shimmer(
+                "fp-loading",
+                available.min(320.),
+                8.,
+                pal,
+                app.settings.reduced_motion,
+            ))
+            .child("Opening document…")
+            .into_any_element(),
+        FilePreviewContent::Pdf(doc) => pdf::render(app, doc, &q_lower, pal, window, cx),
+        FilePreviewContent::RichDoc { blocks, .. } => window.with_element_namespace(
+            SharedString::from(format!("docx-{}", fp.path.display())),
+            |window| document::render(blocks, &q_lower, fp.zoom_pct, pal, window, cx),
+        ),
+        FilePreviewContent::Spreadsheet {
+            sheets,
+            active_sheet,
+        } => sheet::render(sheets, *active_sheet, &q_lower, pal, window, cx),
+        FilePreviewContent::Slides {
+            slides,
+            active_slide,
+        } => slides::render(slides, *active_slide, pal, window, cx),
+        FilePreviewContent::Archive(tree) => archive::render(tree, &q_lower, available, pal, cx),
+        FilePreviewContent::Text { .. } => reading::text(fp, &q_lower, available, pal, cx),
+        FilePreviewContent::Markdown { blocks, .. } => {
+            reading::markdown(blocks, &q_lower, available, pal)
+        }
+        FilePreviewContent::Book {
+            chapters,
+            active,
+            font,
+        } => reading::book(chapters, *active, *font, available, pal, cx),
+        FilePreviewContent::Vector(image) => div()
+            .size_full()
+            .p(px(18.))
+            .bg(rgb(0xffffff))
+            .child(
+                img(image.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            )
+            .into_any_element(),
+        FilePreviewContent::Cards(cards) => reading::cards(cards, available, pal),
         FilePreviewContent::BinaryInfo {
             detected_type,
             sha256,
             hex_lines,
         } => {
-            let mut col = column![
-                text(format!("Detected format: {detected_type}"))
-                    .size(14)
-                    .color(pal.text_primary),
-                text(format!("SHA-256: {sha256}"))
-                    .size(11)
-                    .font(iced::Font::MONOSPACE)
-                    .color(pal.text_muted),
-                text("Header Hex Preview (first 1 KiB):")
-                    .size(12)
-                    .color(pal.accent),
-            ]
-            .spacing(8);
-            for hl in hex_lines {
-                col = col.push(
-                    text(hl)
-                        .size(11)
-                        .font(iced::Font::MONOSPACE)
-                        .color(pal.text_primary),
+            let mut scroll = div()
+                .id("fp_bin_scroll")
+                .flex()
+                .flex_col()
+                .w(px(available.min(880.)))
+                .h_full()
+                .min_h_0()
+                .p(px(16.0))
+                .gap(px(6.0))
+                .rounded(px(10.0))
+                .bg(pal.bg_list)
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(pal.accent)
+                        .child(detected_type.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(pal.text_muted)
+                        .child(format!("SHA-256: {sha256}")),
+                );
+            for hl in hex_lines.iter().take(120) {
+                scroll = scroll.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(pal.text_secondary)
+                        .child(hl.clone()),
                 );
             }
-            scrollable(
-                container(
-                    container(col)
-                        .max_width(860.0)
-                        .width(Length::Fill)
-                        .padding(24)
-                        .style(move |_| container::Style {
-                            background: Some(Background::Color(pal.bg_list)),
-                            border: Border {
-                                color: pal.border_subtle,
-                                width: 1.0,
-                                radius: 10.0.into(),
-                            },
-                            ..Default::default()
-                        }),
-                )
-                .center_x(Length::Fill)
-                .padding(24),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            scroll.into_any_element()
         }
     };
 
-    let mut header_col = column![
-        container(top_bar)
-            .width(Length::Fill)
-            .padding([8, 16])
-            .style(move |_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.086, 0.090, 0.094))),
-                border: Border {
-                    color: pal.border_subtle,
-                    width: 1.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-    ];
-    if fp.search_open {
-        header_col = header_col.push(
-            container(
-                row![
-                    icons::icon(icons::SEARCH, 14.0, pal.text_muted),
-                    text_input("Find in document...", &fp.search_query)
-                        .on_input(UiMsg::FilePreviewSearchChanged)
-                        .padding([6, 10])
-                        .size(12)
-                        .width(Length::Fixed(320.0))
-                        .style(move |_t, s| input_style(pal, s)),
-                    button(icons::icon(icons::CLOSE, 13.0, pal.text_muted))
-                        .padding(5)
-                        .style(move |_t, s| ghost_btn(pal, s))
-                        .on_press(UiMsg::ToggleFilePreviewSearch),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(8),
-            )
-            .width(Length::Fill)
-            .align_x(Alignment::End)
-            .padding([6, 18])
-            .style(move |_| container::Style {
-                background: Some(Background::Color(pal.bg_chrome)),
-                border: Border {
-                    color: pal.border_subtle,
-                    width: 1.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-        );
-    }
+    let fp_path_save = fp.path.clone();
+    let fp_fname_save = fp.file_name.clone();
+    let fp_path_open = fp.path.clone();
+    let can_copy = matches!(
+        &fp.content,
+        FilePreviewContent::RichDoc { raw_copy_text, .. } | FilePreviewContent::Text { raw_copy_text, .. }
+            if !raw_copy_text.is_empty()
+    ) || matches!(
+        fp.content,
+        FilePreviewContent::Markdown { .. }
+            | FilePreviewContent::Book { .. }
+            | FilePreviewContent::Cards(_)
+            | FilePreviewContent::Spreadsheet { .. }
+            | FilePreviewContent::Slides { .. }
+    );
 
-    let mut stage_layers: Vec<Element<'a, UiMsg>> = vec![body];
-
-    // Floating bottom-right vertical page & zoom pill (matching Screenshot 2).
-    let floating_pill: Option<Element<'a, UiMsg>> = match &fp.content {
-        FilePreviewContent::Pdf { page_index, page_count, .. } if *page_count > 0 => {
-            let pill_col = column![
-                container(text(format!("{}", page_index + 1)).size(11).color(pal.text_primary))
-                    .center_x(Length::Fixed(26.0))
-                    .center_y(Length::Fixed(24.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.08))),
-                        border: Border {
-                            color: pal.border_subtle,
-                            width: 1.0,
-                            radius: 5.0.into(),
-                        },
-                        ..Default::default()
-                    }),
-                text(format!("{page_count}")).size(11).color(pal.text_muted),
-                button(icons::icon(icons::CHEVRON_UP, 14.0, pal.text_primary))
-                    .padding([5, 6])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::StepPdfPage(-1)),
-                button(icons::icon(icons::CHEVRON_DOWN, 14.0, pal.text_primary))
-                    .padding([5, 6])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::StepPdfPage(1)),
-                container(text(""))
-                    .width(Length::Fixed(24.0))
-                    .height(Length::Fixed(1.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.border_subtle)),
-                        ..Default::default()
-                    }),
-                button(icons::icon(icons::ZOOM_IN, 14.0, pal.text_primary))
-                    .padding([5, 6])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::ZoomPdfPreview(25)),
-                button(icons::icon(icons::ZOOM_OUT, 14.0, pal.text_primary))
-                    .padding([5, 6])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::ZoomPdfPreview(-25)),
-            ]
-            .align_x(Alignment::Center)
-            .spacing(5);
-            Some(
-                container(pill_col)
-                    .width(Length::Fixed(40.0))
-                    .padding([8, 4])
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(Color::from_rgba(0.125, 0.133, 0.141, 0.94))),
-                        border: Border {
-                            color: pal.border_subtle,
-                            width: 1.0,
-                            radius: 10.0.into(),
-                        },
-                        shadow: Shadow {
-                            color: Color::from_rgba(0.0, 0.0, 0.0, 0.42),
-                            offset: Vector::new(0.0, 4.0),
-                            blur_radius: 14.0,
-                        },
-                        ..Default::default()
-                    })
-                    .into(),
-            )
-        }
-        FilePreviewContent::Slides { slides, active_slide } if !slides.is_empty() => {
-            let pill_col = column![
-                container(text(format!("{}", active_slide + 1)).size(11).color(pal.text_primary))
-                    .center_x(Length::Fixed(26.0))
-                    .center_y(Length::Fixed(24.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.08))),
-                        border: Border {
-                            color: pal.border_subtle,
-                            width: 1.0,
-                            radius: 5.0.into(),
-                        },
-                        ..Default::default()
-                    }),
-                text(format!("{}", slides.len())).size(11).color(pal.text_muted),
-                button(icons::icon(icons::CHEVRON_UP, 14.0, pal.text_primary))
-                    .padding([5, 6])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::StepPreviewSlide(-1)),
-                button(icons::icon(icons::CHEVRON_DOWN, 14.0, pal.text_primary))
-                    .padding([5, 6])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::StepPreviewSlide(1)),
-            ]
-            .align_x(Alignment::Center)
-            .spacing(5);
-            Some(
-                container(pill_col)
-                    .width(Length::Fixed(40.0))
-                    .padding([8, 4])
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(Color::from_rgba(0.125, 0.133, 0.141, 0.94))),
-                        border: Border {
-                            color: pal.border_subtle,
-                            width: 1.0,
-                            radius: 10.0.into(),
-                        },
-                        ..Default::default()
-                    })
-                    .into(),
-            )
-        }
-        _ => None,
-    };
-
-    if let Some(pill) = floating_pill {
-        stage_layers.push(
-            container(column![vertical_space(), row![horizontal_space(), pill]].padding([16, 18]))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-        );
-    }
-
-    // Floating dropdown under "Edit PDF v" matching Screenshot 2's dark popover menu.
-    if fp.show_edit_menu {
-        let mut menu_col = column![].spacing(2).padding(6);
-        if fp.copyable_text().is_some() {
-            menu_col = menu_col.push(menu_item(
-                pal,
-                icons::COPY,
-                "Copy document text",
-                UiMsg::CopyFilePreviewText,
-                pal.text_primary,
-            ));
-        }
-        if is_pdf {
-            menu_col = menu_col
-                .push(menu_item(
-                    pal,
-                    icons::ZOOM_IN,
-                    "Zoom in (+25%)",
-                    UiMsg::ZoomPdfPreview(25),
-                    pal.text_primary,
-                ))
-                .push(menu_item(
-                    pal,
-                    icons::ZOOM_OUT,
-                    "Reset zoom (125%)",
-                    UiMsg::ZoomPdfPreview(0),
-                    pal.text_primary,
-                ));
-        }
-        menu_col = menu_col
-            .push(menu_item(
-                pal,
-                icons::DOWNLOAD,
-                "Save a copy...",
-                UiMsg::SaveMediaAs(fp.path.clone(), fp.file_name.clone()),
-                pal.text_primary,
-            ))
-            .push(divider(pal))
-            .push(
-                button(
-                    row![
-                        icons::icon(icons::EXTERNAL_OPEN, 15.0, pal.text_primary),
-                        column![
-                            text("Open with...").size(12).color(pal.text_primary),
-                            text("Opens the registered app for this file").size(10).color(pal.text_muted),
-                        ]
-                        .spacing(1)
-                        .width(Length::Fill),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(10),
+    div()
+        .id("file_preview")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .overflow_hidden()
+        .bg(rgba(0x000000EA))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .px(px(20.0))
+                .py(px(12.0))
+                .bg(pal.bg_chrome)
+                .border_b_1()
+                .border_color(pal.border_hairline)
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w(px(160.))
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .bg(badge_col)
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .child(fp.kind_badge.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(14.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(pal.text_primary)
+                                        .child(fp.file_name.clone()),
+                                )
+                                .child(div().text_size(px(11.5)).text_color(pal.text_muted).child(
+                                    if matches!(fp.content, FilePreviewContent::Loading) {
+                                        "Opening…".to_string()
+                                    } else {
+                                        format!("{} · {size_lbl}", fp.kind_badge)
+                                    },
+                                )),
+                        ),
                 )
-                .width(Length::Fill)
-                .padding([8, 10])
-                .style(move |_t, s| ghost_btn(pal, s))
-                .on_press(UiMsg::OpenMediaFile(fp.path.clone())),
-            )
-            .push(
-                button(
-                    row![
-                        icons::icon(icons::EDIT, 15.0, pal.text_muted),
-                        column![
-                            text("Choose another app...").size(12).color(pal.text_primary),
-                            text("Pick an app from OS Open With dialog").size(10).color(pal.text_muted),
-                        ]
-                        .spacing(1)
-                        .width(Length::Fill),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(10),
-                )
-                .width(Length::Fill)
-                .padding([8, 10])
-                .style(move |_t, s| ghost_btn(pal, s))
-                .on_press(UiMsg::OpenMediaFileWith(fp.path.clone())),
-            );
-
-        let popover = container(menu_col)
-            .width(Length::Fixed(236.0))
-            .style(move |_| popover_box(pal));
-        stage_layers.push(
-            container(
-                column![
-                    row![horizontal_space(), popover].padding(iced::Padding {
-                        top: 6.0,
-                        right: 210.0,
-                        bottom: 0.0,
-                        left: 0.0,
-                    }),
-                    vertical_space(),
-                ],
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into(),
-        );
-    }
-
-    block_pointer(
-        container(
-            column![
-                header_col,
-                stack(stage_layers).width(Length::Fill).height(Length::Fill),
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill),
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .when(fp.search_open, |d| {
+                            d.child(
+                                div()
+                                    .w(px(200.0))
+                                    .child(input_wrap(app.file_preview_search_input.clone(), pal)),
+                            )
+                        })
+                        .when(fp.can_search(), |d| {
+                            d.child(subtle_btn(
+                                "fp_search_tog",
+                                if fp.search_open { "Hide Find" } else { "Find" },
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(f) = this.file_preview.as_mut() {
+                                        f.search_open = !f.search_open;
+                                        if !f.search_open {
+                                            f.search_query.clear();
+                                            this.file_preview_search_input
+                                                .update(cx, |i, cx| i.clear(cx));
+                                        }
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                        })
+                        .when(can_copy, |d| {
+                            d.child(subtle_btn(
+                                "fp_copy_txt",
+                                "Copy Text",
+                                pal,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(text) =
+                                        this.file_preview.as_ref().and_then(|fp| fp.copyable_text())
+                                        && let Ok(mut cb) = arboard::Clipboard::new()
+                                        && cb.set_text(text).is_ok()
+                                    {
+                                        this.notice_banner = Some("Document text copied.".into());
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        .child(subtle_btn(
+                            "fp_open_with",
+                            if is_pdf { "Open with..." } else { "Open in OS" },
+                            pal,
+                            cx.listener(move |_, _, _, _| {
+                                let _ = media_cache::open_with_in_os(&fp_path_open);
+                            }),
+                        ))
+                        .child(primary_btn(
+                            "fp_save_as",
+                            "Save As",
+                            pal,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(dest) = rfd::FileDialog::new()
+                                    .set_file_name(&fp_fname_save)
+                                    .save_file()
+                                {
+                                    if std::fs::copy(&fp_path_save, &dest).is_ok() {
+                                        this.notice_banner =
+                                            Some(format!("Saved to {}", dest.display()));
+                                        cx.notify();
+                                    }
+                                }
+                            }),
+                        ))
+                        .child(subtle_btn(
+                            "fp_close",
+                            "Close",
+                            pal,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_file_preview();
+                                cx.notify();
+                            }),
+                        )),
+                ),
         )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb(0.071, 0.075, 0.078))),
-            ..Default::default()
-        }),
-    )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(body),
+        )
+        .into_any_element()
 }
 
-/// Full WhatsApp Web Pre-Send Media Editor overlay: large preview stage, Rotate 90°, HD toggle,
-/// Send-as-Photo/Document switch, centered caption input, multi-file filmstrip with `+`, and circular Send.
-pub fn view_media_composer_overlay<'a>(
-    pal: Palette,
-    items: &'a [PendingAttachment],
-    active_idx: usize,
-    active_tool: EditTool,
-) -> Element<'a, UiMsg> {
-    let Some(cur) = items.get(active_idx).or_else(|| items.first()) else {
-        return container(text("")).into();
-    };
-    let att = &cur.attachment;
-    let is_image = att.kind == MediaKind::Image;
-    let can_toggle_kind = is_image
-        || (att.kind == MediaKind::Document && crate::types::is_image_extension(&cur.src_path));
-    let mut meta_parts = vec![format_file_size(att.file_size), att.extension_badge()];
-    if let (Some(w), Some(h)) = (att.width, att.height) {
-        meta_parts.insert(0, format!("{w}×{h}"));
-    }
-    let meta_line = meta_parts.join(" · ");
+// ============================================================================
+// 8. Full-Screen Pre-Send Media Composer Carousel (`view_media_composer_overlay`)
+// ============================================================================
 
-    let mut top_bar = row![
-        button(icons::icon(icons::CLOSE, 18.0, pal.text_primary))
-            .padding(8)
-            .style(move |_t, s| ghost_btn(pal, s))
-            .on_press(UiMsg::CancelPendingAttachment),
-        horizontal_space(),
-    ]
-    .align_y(Alignment::Center)
-    .spacing(8);
+pub fn render_media_composer_overlay(
+    app: &WaGpuiApp,
+    window: &mut Window,
+    pal: Palette,
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let total = app.staged_files.len();
+    if total == 0 {
+        return div().into_any_element();
+    }
+    let active_idx = app.media_composer_idx.min(total - 1);
+    let cur = &app.staged_files[active_idx];
+    let extension = cur
+        .path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_ascii_uppercase();
+    let can_send_media = crate::types::is_image_extension(&cur.path)
+        || matches!(extension.as_str(), "MP4" | "MOV" | "MKV");
+    let is_image = !cur.as_document && crate::types::is_image_extension(&cur.path);
+    let is_video = !cur.as_document && crate::types::is_video_extension(&cur.path);
+    let preview = app
+        .media_images
+        .get(&*cur.path)
+        .filter(|_| !cur.as_document)
+        .cloned();
+    let cropping = is_image && cur.tool == EditTool::Crop;
+    let can_send = !cropping && !app.attachment_busy && !cur.drag.dragging;
+
+    let mut top_bar = div()
+        .flex()
+        .flex_wrap()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(18.0))
+        .py(px(12.0))
+        .bg(pal.bg_chrome)
+        .border_b_1()
+        .border_color(pal.border_hairline)
+        .child(subtle_btn(
+            "mc_cancel",
+            "Close",
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.show_media_composer = false;
+                this.staged_files.clear();
+                cx.notify();
+            }),
+        ));
 
     if is_image {
-        let tool_btn = |label: &'a str, tool: EditTool| {
-            let active = active_tool == tool;
-            button(
-                text(label)
-                    .size(12)
-                    .color(if active { pal.on_accent } else { pal.text_primary }),
-            )
-            .padding([5, 10])
-            .style(move |_t, s| button::Style {
-                background: Some(Background::Color(if active {
-                    pal.accent
-                } else if matches!(s, button::Status::Hovered) {
-                    pal.bg_hover
-                } else {
-                    pal.bg_chrome
-                })),
-                text_color: if active { pal.on_accent } else { pal.text_primary },
-                border: Border {
-                    color: if active { pal.accent } else { pal.border_subtle },
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                ..Default::default()
-            })
-            .on_press(UiMsg::SelectImageEditTool(if active { EditTool::None } else { tool }))
-        };
-        top_bar = top_bar
-            .push(tool_btn("Crop", EditTool::Crop))
-            .push(tool_btn("Blur / Redact", EditTool::BlurBrush))
-            .push(tool_btn("Draw", EditTool::DrawPen))
-            .push(tool_btn("Arrow", EditTool::HighlightArrow))
-            .push(
-                button(text("Rotate 90°").size(12).color(pal.text_primary))
-                    .padding([6, 12])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::RotatePendingImage),
-            )
-            .push(
-                button(text("Undo").size(12).color(pal.text_muted))
-                    .padding([5, 9])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::UndoPendingImageEdit),
-            )
-            .push(
-                button(text("Reset").size(12).color(pal.text_muted))
-                    .padding([5, 9])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::ResetPendingImageEdits),
-            );
-    }
-
-    // WhatsApp HD Quality Toggle for BOTH Photos and Videos
-    if matches!(att.kind, MediaKind::Image | MediaKind::Video) {
-        top_bar = top_bar.push(
-            button(
-                text(if cur.hd { "HD · ON" } else { "HD · SD" })
-                    .size(12)
-                    .color(if cur.hd { pal.on_accent } else { pal.text_primary }),
-            )
-            .padding([5, 11])
-            .style(move |_t, s| button::Style {
-                background: Some(Background::Color(if cur.hd {
-                    pal.accent
-                } else if matches!(s, button::Status::Hovered) {
-                    pal.bg_hover
-                } else {
-                    pal.bg_chrome
-                })),
-                text_color: if cur.hd { pal.on_accent } else { pal.text_primary },
-                border: Border {
-                    color: if cur.hd { pal.accent } else { pal.border_subtle },
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                ..Default::default()
-            })
-            .on_press(UiMsg::TogglePendingHd),
-        );
-    }
-
-    if can_toggle_kind {
-        top_bar = top_bar.push(
-            button(
-                text(if is_image {
-                    "Sending as Photo"
-                } else {
-                    "Sending as Document"
-                })
-                .size(11)
-                .color(pal.accent),
-            )
-            .padding([5, 11])
-            .style(move |_t, s| ghost_btn(pal, s))
-            .on_press(UiMsg::TogglePendingPhotoOrDoc),
-        );
-        if is_image {
-            top_bar = top_bar.push(
-                button(
-                    row![
-                        icons::icon(icons::STICKER_MAKER, 13.0, pal.accent),
-                        text("Send as Sticker").size(11).color(pal.accent),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(5),
-                )
-                .padding([5, 10])
-                .style(move |_t, s| ghost_btn(pal, s))
-                .on_press(UiMsg::SendPendingAsSticker),
-            );
-            top_bar = top_bar.push(
-                button(text("Cutout BG").size(11).color(pal.text_primary))
-                    .padding([5, 9])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::ApplyPendingImageEdit(
-                        crate::image_editor::ImageEditOp::StickerCutout { tolerance: 34 },
-                    )),
-            );
-            top_bar = top_bar.push(
-                button(text("Circle Mask").size(11).color(pal.text_primary))
-                    .padding([5, 9])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::ApplyPendingImageEdit(
-                        crate::image_editor::ImageEditOp::CircleMask,
-                    )),
-            );
-            if !cur.caption.trim().is_empty() {
-                top_bar = top_bar.push(
-                    button(text("Stamp Text").size(11).color(pal.accent))
-                        .padding([5, 9])
-                        .style(move |_t, s| ghost_btn(pal, s))
-                        .on_press(UiMsg::ApplyPendingImageEdit(
-                            crate::image_editor::ImageEditOp::TextLabel {
-                                text: cur.caption.trim().to_string(),
-                                x_norm: 0.5,
-                                y_norm: 0.86,
-                                color: [255, 255, 255, 255],
-                            },
-                        )),
-                );
-            }
-        }
-    }
-
-    // (1) View-once toggle: WhatsApp protocol supports View Once on Photos, Videos, and Audio (not Documents)
-    if matches!(att.kind, MediaKind::Image | MediaKind::Video | MediaKind::Audio) {
-        if att.kind == MediaKind::Video {
-            let is_ptv = cur.ptv;
-            top_bar = top_bar.push(
-                button(
-                    text(if is_ptv { "Video Note (PTV) · ON" } else { "Video Note (PTV)" })
-                        .size(11)
-                        .color(if is_ptv { pal.on_accent } else { pal.text_primary }),
-                )
-                .padding([5, 10])
-                .style(move |_t, s| {
-                    if is_ptv {
-                        primary_btn(pal, s)
-                    } else {
-                        ghost_btn(pal, s)
-                    }
-                })
-                .on_press(UiMsg::TogglePendingPtv),
-            );
-        }
-        let vo = cur.view_once;
-        top_bar = top_bar.push(
-            button(
-                row![
-                    container(text("1").size(10).color(if vo { pal.accent } else { pal.on_accent }))
-                        .center_x(Length::Fixed(16.0))
-                        .center_y(Length::Fixed(16.0))
-                        .style(move |_| container::Style {
-                            background: Some(Background::Color(if vo { pal.on_accent } else { pal.accent })),
-                            border: Border { radius: 8.0.into(), ..Default::default() },
-                            ..Default::default()
-                        }),
-                    text(if vo { "View once · ON" } else { "View once" })
-                        .size(12)
-                        .color(if vo { pal.on_accent } else { pal.text_primary }),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(6),
-            )
-            .padding([5, 11])
-            .style(move |_t, s| button::Style {
-                background: Some(Background::Color(if vo {
-                    pal.accent
-                } else if matches!(s, button::Status::Hovered) {
-                    pal.bg_hover
-                } else {
-                    pal.bg_chrome
-                })),
-                text_color: if vo { pal.on_accent } else { pal.text_primary },
-                border: Border {
-                    color: if vo { pal.accent } else { pal.border_subtle },
-                    width: 1.0,
-                    radius: 10.0.into(),
-                },
-                ..Default::default()
-            })
-            .on_press(UiMsg::TogglePendingViewOnce),
-        );
+        top_bar = top_bar.child(editor::toolbar(app, active_idx, pal, cx));
     }
 
     top_bar = top_bar
-        .push(horizontal_space())
-        .push(text(meta_line).size(12).color(pal.text_muted));
+        .when(is_image && !cropping, |d| {
+            d.child(choice_chip(
+                "mc_hd",
+                if cur.hd_quality {
+                    "HD"
+                } else {
+                    "SD"
+                },
+                cur.hd_quality,
+                pal,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(item) = this.staged_files.get_mut(active_idx) {
+                        item.hd_quality = !item.hd_quality;
+                        cx.notify();
+                    }
+                }),
+            ))
+        })
+        .when(can_send_media && !cropping, |d| {
+            d.child(choice_chip(
+                "mc_kind",
+                if cur.as_document {
+                    "Sending as Document"
+                } else {
+                    "Sending as Media"
+                },
+                !cur.as_document,
+                pal,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(item) = this.staged_files.get_mut(active_idx) {
+                        item.as_document = !item.as_document;
+                        item.view_once = false;
+                        item.ptv = false;
+                        this.select_attachment(active_idx, cx);
+                        cx.notify();
+                    }
+                }),
+            ))
+        })
+        .when((is_image || is_video) && !cropping, |d| {
+            d.child(choice_chip(
+                "mc_vo",
+                if cur.view_once {
+                    "View once · ON"
+                } else {
+                    "View once"
+                },
+                cur.view_once,
+                pal,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(item) = this.staged_files.get_mut(active_idx) {
+                        item.view_once = !item.view_once;
+                        cx.notify();
+                    }
+                }),
+            ))
+        })
+        .when(is_video, |d| {
+            d.child(choice_chip(
+                "mc_ptv",
+                if cur.ptv {
+                    "Video Note (PTV) · ON"
+                } else {
+                    "Video Note (PTV)"
+                },
+                cur.ptv,
+                pal,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(item) = this.staged_files.get_mut(active_idx) {
+                        item.ptv = !item.ptv;
+                        cx.notify();
+                    }
+                }),
+            ))
+        });
 
-    let center_stage: Element<'a, UiMsg> = if let Some(h) = &cur.preview_handle {
-        let preview_img = image(h.clone())
-            .content_fit(ContentFit::Contain)
-            .width(Length::Fill)
-            .height(Length::Fill);
-        let interactive: Element<'a, UiMsg> = if is_image && active_tool != EditTool::None {
-            stack![
-                preview_img,
-                image_editor::image_editor_canvas(active_tool, pal.accent, UiMsg::ApplyPendingImageEdit),
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-        } else {
-            preview_img.into()
-        };
-        container(interactive)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(24)
-        .into()
-    } else {
-        let fname = att.file_name.as_deref().unwrap_or("Attachment");
-        container(
-            column![
-                icons::icon(icons::DOCUMENT, 48.0, pal.accent),
-                text(fname).size(16).color(pal.text_primary),
-                text(format_file_size(att.file_size)).size(12).color(pal.text_muted),
-            ]
-            .align_x(Alignment::Center)
-            .spacing(10),
-        )
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-    };
+    let handle = thumbnail_scroll("composer-strip-scroll", active_idx, total, window, cx);
+    let mut strip = div()
+        .id("mc_strip")
+        .track_scroll(&handle)
+        .overflow_x_scroll()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap(px(8.0));
 
-    let caption_bar = container(
-        container(
-            text_input("Add a caption", &cur.caption)
-                .on_input(UiMsg::PendingCaptionChanged)
-                .on_submit(UiMsg::SendPendingAttachment)
-                .padding(10)
-                .style(move |_t, _s| text_input::Style {
-                    background: Background::Color(Color::TRANSPARENT),
-                    border: Border::default(),
-                    icon: pal.text_muted,
-                    placeholder: pal.text_muted,
-                    value: pal.text_primary,
-                    selection: pal.accent_dim,
+    for (ix, it) in app.staged_files.iter().enumerate() {
+        let is_cur = ix == active_idx;
+        let thumb = app.media_images.get(&*it.path).cloned();
+        strip = strip.child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(4.0))
+                .when(is_cur && ix > 0, |d| {
+                    d.child(subtle_btn(
+                        SharedString::from(format!("mc_ml_{ix}")),
+                        "←",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            if !this.attachment_busy && ix > 0 && ix < this.staged_files.len() {
+                                this.staged_files.swap(ix - 1, ix);
+                                this.media_composer_idx = ix - 1;
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("mc_th_{ix}")))
+                        .relative()
+                        .size(px(60.))
+                        .flex_shrink_0()
+                        .rounded(px(8.0))
+                        .overflow_hidden()
+                        .bg(pal.bg_card_inner)
+                        .border_2()
+                        .border_color(if is_cur {
+                            pal.accent
+                        } else {
+                            pal.border_hairline
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.attachment_busy && !is_cur {
+                                this.select_attachment(ix, cx);
+                                cx.notify();
+                            }
+                        }))
+                        .child(if let Some(h) = thumb {
+                            img(h)
+                                .size_full()
+                                .object_fit(ObjectFit::Contain)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(pal.text_muted)
+                                .child(
+                                    it.path
+                                        .extension()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("file")
+                                        .chars()
+                                        .take(5)
+                                        .collect::<String>()
+                                        .to_ascii_uppercase(),
+                                )
+                                .into_any_element()
+                        }),
+                )
+                .when(is_cur && ix + 1 < total, |d| {
+                    d.child(subtle_btn(
+                        SharedString::from(format!("mc_mr_{ix}")),
+                        "→",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            if !this.attachment_busy && ix + 1 < this.staged_files.len() {
+                                this.staged_files.swap(ix, ix + 1);
+                                this.media_composer_idx = ix + 1;
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                })
+                .when(is_cur, |d| {
+                    d.child(subtle_btn(
+                        SharedString::from(format!("mc_rm_{ix}")),
+                        "×",
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            if !this.attachment_busy && ix < this.staged_files.len() {
+                                this.staged_files.remove(ix);
+                                this.select_attachment(ix, cx);
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                }),
+        );
+    }
+
+    let recipient = app
+        .selected_jid
+        .as_ref()
+        .and_then(|jid| app.chats.iter().find(|c| &c.jid == jid))
+        .filter(|_| !(app.privacy_blur.enabled && app.privacy_blur.blur_contacts))
+        .map(|chat| app.resolve_chat_title(chat));
+    let thumbnails = div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(12.))
+        .w_full()
+        .max_w(px(760.))
+        .child(strip)
+        .child(subtle_btn(
+            "mc_add_more",
+            "+ Add",
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.pick_attachments(false, false, cx);
+            }),
+        ))
+        .when_some(recipient, |d, name| {
+            d.child(
+                div()
+                    .max_w(px(160.))
+                    .truncate()
+                    .text_size(px(13.))
+                    .text_color(pal.text_secondary)
+                    .child(name),
+            )
+        });
+    let footer = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(12.))
+        .px(px(18.))
+        .pt(px(12.))
+        .pb(px(18.))
+        .bg(pal.bg_chrome)
+        .border_t_1()
+        .border_color(pal.border_hairline)
+        .child(thumbnails)
+        .child(
+            div()
+                .w_full()
+                .max_w(px(760.))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .rounded_full()
+                        .px(px(18.))
+                        .py(px(11.))
+                        .bg(pal.bg_list)
+                        .child(app.media_caption_input.clone()),
+                )
+                .child(
+                    div()
+                        .id("mc_send_all")
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded_full()
+                        .px(px(18.))
+                        .py(px(12.))
+                        .bg(pal.accent)
+                        .text_color(pal.on_accent)
+                        .text_size(px(14.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .when(can_send, |d| d.cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.send_staged_files(cx))))
+                        .when(!can_send, |d| d.opacity(0.45))
+                        .child(if app.attachment_busy {
+                            "Processing…".to_owned()
+                        } else if total == 1 {
+                            "Send".to_owned()
+                        } else {
+                            format!("Send ({total})")
+                        })
+                        .child(
+                            svg()
+                                .path("icons/send.svg")
+                                .size(px(18.))
+                                .text_color(pal.on_accent),
+                        ),
+                ),
+        );
+
+    div()
+        .id("media_composer")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .overflow_hidden()
+        .bg(pal.bg_app)
+        .flex()
+        .flex_col()
+        .child(top_bar)
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .p(px(16.0))
+                .child(if let Some(h) = preview {
+                    editor::render(app, active_idx, h, cx)
+                } else {
+                    div()
+                        .max_w_full()
+                        .mt(px(32.))
+                        .p(px(28.0))
+                        .rounded(px(14.0))
+                        .bg(pal.bg_list)
+                        .border_1()
+                        .border_color(pal.border_hairline)
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            svg()
+                                .path("icons/document.svg")
+                                .size(px(54.0))
+                                .text_color(file_badge_color(&extension)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .max_w_full()
+                                .truncate()
+                                .text_color(pal.text_primary)
+                                .child(cur.file_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(pal.text_secondary)
+                                .child(format!("{extension} · {} of {total}", active_idx + 1)),
+                        )
+                        .into_any_element()
                 }),
         )
-        .max_width(560.0)
-        .width(Length::Fill)
-        .padding([0, 12])
-        .style(move |_| container::Style {
-            background: Some(Background::Color(pal.bg_chrome)),
-            border: Border {
-                color: pal.border_subtle,
-                width: 1.0,
-                radius: 22.0.into(),
-            },
-            ..Default::default()
-        }),
-    )
-    .center_x(Length::Fill)
-    .padding([8, 20]);
-
-    let mut strip = row![].spacing(8).align_y(Alignment::Center);
-    for (idx, item) in items.iter().enumerate() {
-        let is_cur = idx == active_idx;
-        let thumb: Element<'a, UiMsg> = if let Some(h) = &item.preview_handle {
-            image(h.clone())
-                .content_fit(ContentFit::Cover)
-                .width(Length::Fixed(52.0))
-                .height(Length::Fixed(52.0))
-                .into()
-        } else {
-            container(icons::icon(
-                if item.attachment.kind == MediaKind::Video {
-                    icons::VIDEO
-                } else {
-                    icons::DOCUMENT
-                },
-                20.0,
-                pal.text_muted,
-            ))
-                .center_x(Length::Fixed(52.0))
-                .center_y(Length::Fixed(52.0))
-                .into()
-        };
-        let badged_thumb: Element<'a, UiMsg> = if item.hd {
-            stack![
-                thumb,
-                container(
-                    container(text("HD").size(8).color(pal.on_accent))
-                        .padding([1, 4])
-                        .style(move |_| container::Style {
-                            background: Some(Background::Color(pal.accent)),
-                            border: Border { radius: 4.0.into(), ..Default::default() },
-                            ..Default::default()
-                        })
-                )
-                .align_x(Alignment::End)
-                .align_y(Alignment::Start)
-                .padding(2)
-                .width(Length::Fixed(52.0))
-                .height(Length::Fixed(52.0)),
-            ]
-            .width(Length::Fixed(52.0))
-            .height(Length::Fixed(52.0))
-            .into()
-        } else {
-            thumb
-        };
-        strip = strip.push(
-            button(
-                container(badged_thumb)
-                    .width(Length::Fixed(52.0))
-                    .height(Length::Fixed(52.0))
-                    .clip(true)
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.bg_card_inner)),
-                        border: Border {
-                            color: if is_cur { pal.accent } else { pal.border_subtle },
-                            width: if is_cur { 2.5 } else { 1.0 },
-                            radius: 8.0.into(),
-                        },
-                        ..Default::default()
-                    }),
-            )
-            .padding(0)
-            .style(|_t, _s| button::Style::default())
-            .on_press(UiMsg::SelectPendingAttachment(idx)),
-        );
-    }
-    strip = strip.push(
-        button(
-            container(text("+").size(22).color(pal.text_primary))
-                .center_x(Length::Fixed(52.0))
-                .center_y(Length::Fixed(52.0)),
-        )
-        .padding(0)
-        .style(move |_t, s| button::Style {
-            background: Some(Background::Color(if matches!(s, button::Status::Hovered) {
-                pal.bg_hover
-            } else {
-                pal.bg_chrome
-            })),
-            text_color: pal.text_primary,
-            border: Border {
-                color: pal.border_subtle,
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            ..Default::default()
-        })
-        .on_press(UiMsg::AddMorePendingMedia),
-    );
-    if items.len() > 1 {
-        strip = strip.push(
-            text(format!("{}/{}", active_idx + 1, items.len()))
-                .size(11)
-                .color(pal.text_muted),
-        );
-        if active_idx > 0 {
-            strip = strip.push(
-                button(icons::icon(icons::CHEVRON_LEFT, 14.0, pal.text_primary))
-                    .padding([6, 8])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::ReorderPendingAttachment(-1)),
-            );
-        }
-        if active_idx + 1 < items.len() {
-            strip = strip.push(
-                button(icons::icon(icons::CHEVRON_RIGHT, 14.0, pal.text_primary))
-                    .padding([6, 8])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::ReorderPendingAttachment(1)),
-            );
-        }
-        strip = strip.push(
-            button(text("Remove").size(11).color(pal.danger))
-                .padding([6, 10])
-                .style(move |_t, s| ghost_btn(pal, s))
-                .on_press(UiMsg::RemovePendingAttachment(active_idx)),
-        );
-    }
-
-    let send_btn = button(
-        container(icons::icon(icons::SEND, 20.0, pal.on_accent))
-            .center_x(Length::Fixed(46.0))
-            .center_y(Length::Fixed(46.0)),
-    )
-    .padding(0)
-    .style(move |_t, s| button::Style {
-        background: Some(Background::Color(if matches!(s, button::Status::Hovered) {
-            Color { a: 0.88, ..pal.accent }
-        } else {
-            pal.accent
-        })),
-        text_color: pal.on_accent,
-        border: Border {
-            radius: 23.0.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    })
-    .on_press(UiMsg::SendPendingAttachment);
-
-    let bottom_strip = container(
-        row![
-            container(
-                scrollable(container(strip).width(Length::Shrink).padding([2, 4]))
-                    .direction(scrollable::Direction::Horizontal(
-                        scrollable::Scrollbar::new().width(4).scroller_width(4),
-                    ))
-                    .width(Length::Shrink),
-            )
-            .center_x(Length::Fill)
-            .width(Length::Fill),
-            send_btn,
-        ]
-        .align_y(Alignment::Center)
-        .spacing(12),
-    )
-    .width(Length::Fill)
-    .padding([10, 22])
-    .style(move |_| container::Style {
-        background: Some(Background::Color(pal.bg_chrome)),
-        border: Border {
-            color: pal.border_subtle,
-            width: 1.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-
-    block_pointer(
-        container(
-            column![
-                container(top_bar)
-                    .width(Length::Fill)
-                    .padding([10, 18])
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.bg_chrome)),
-                        border: Border {
-                            color: pal.border_subtle,
-                            width: 1.0,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
-                center_stage,
-                caption_bar,
-                bottom_strip,
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(Color::from_rgba(
-                pal.bg_app.r,
-                pal.bg_app.g,
-                pal.bg_app.b,
-                0.98,
-            ))),
-            ..Default::default()
-        }),
-    )
+        .child(footer)
+        .into_any_element()
 }
 
-/// WhatsApp Web drag-and-drop file hover dropzone overlay.
-pub fn view_file_dropzone_overlay<'a>(pal: Palette, staged_count: usize) -> Element<'a, UiMsg> {
+// ============================================================================
+// 9. Full-Pane Frosted File Dropzone Overlay (`view_file_dropzone_overlay`)
+// ============================================================================
+
+pub fn render_file_dropzone_overlay(app: &WaGpuiApp, pal: Palette) -> AnyElement {
+    let staged_count = app.staged_files.len();
     let subtitle = if staged_count > 0 {
         format!("Drop to add to staging carousel ({staged_count} file(s) queued)")
     } else {
         "Drop photos, videos, or documents to stage & send".to_string()
     };
-    container(
-        container(
-            column![
-                container(icons::icon(icons::ATTACH, 30.0, pal.on_accent))
-                    .center_x(Length::Fixed(64.0))
-                    .center_y(Length::Fixed(64.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.accent)),
-                        border: Border { radius: 32.0.into(), ..Default::default() },
-                        ..Default::default()
-                    }),
-                text("Drop files here")
-                    .size(20)
-                    .font(iced::Font {
-                        weight: iced::font::Weight::Semibold,
-                        ..iced::Font::DEFAULT
-                    })
-                    .color(pal.text_primary),
-                text(subtitle).size(13).color(pal.text_muted),
-            ]
-            .align_x(Alignment::Center)
-            .spacing(12),
+    div()
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x0A0D10B8))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .px(px(56.0))
+                .py(px(36.0))
+                .rounded(px(18.0))
+                .bg(pal.bg_popover)
+                .border_2()
+                .border_color(pal.accent)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .w(px(64.0))
+                        .h(px(64.0))
+                        .rounded_full()
+                        .bg(pal.accent)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .path("icons/attach.svg")
+                                .size(px(30.0))
+                                .text_color(pal.on_accent),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(20.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(pal.text_primary)
+                        .child("Drop files here"),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(pal.text_muted)
+                        .child(subtitle),
+                ),
         )
-        .padding([36, 56])
-        .style(move |_| container::Style {
-            background: Some(Background::Color(pal.bg_popover)),
-            border: Border {
-                color: pal.accent,
-                width: 2.0,
-                radius: 18.0.into(),
-            },
-            shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
-                offset: Vector::new(0.0, 12.0),
-                blur_radius: 28.0,
-            },
-            ..Default::default()
-        }),
-    )
-    .center_x(Length::Fill)
-    .center_y(Length::Fill)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(Color::from_rgba(0.04, 0.05, 0.06, 0.72))),
-        ..Default::default()
-    })
-    .into()
+        .into_any_element()
 }
 
-/// WhatsApp Web Sticker Preview modal: centered large sticker + "Add to Favorites" / "Remove from Favorites" pill.
-pub fn view_sticker_preview_overlay<'a>(
+// ============================================================================
+// 10. Sticker Preview Modal (`view_sticker_preview_overlay`)
+// ============================================================================
+
+pub fn render_sticker_preview_overlay(
+    app: &WaGpuiApp,
     pal: Palette,
-    st: &'a StickerPreview,
-    is_favorite: bool,
-) -> Element<'a, UiMsg> {
-    let pill_fg = if is_favorite { pal.danger } else { pal.accent };
-    let pill_label = if is_favorite {
-        "Remove from Favorites"
-    } else {
-        "Add to Favorites"
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let Some((path, filehash, jid)) = app.sticker_preview.clone() else {
+        return div().into_any_element();
     };
+    let is_fav = app.favorite_sticker_hashes.contains(&filehash);
+    let fav_path = path.clone();
+    let fav_target = jid.clone();
+    let p_send = path.clone();
 
-    let card = container(
-        column![
-            row![
-                horizontal_space(),
-                button(icons::icon(icons::CLOSE, 17.0, pal.text_muted))
-                    .padding(6)
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::CloseStickerPreview),
-            ]
-            .align_y(Alignment::Center),
-            container(
-                image(st.handle.clone())
-                    .content_fit(ContentFit::Contain)
-                    .width(Length::Fixed(220.0))
-                    .height(Length::Fixed(220.0)),
-            )
-            .center_x(Length::Fill)
-            .padding([8, 20]),
-            container(
-                button(text(pill_label).size(13).color(pill_fg))
-                    .padding([9, 24])
-                    .style(move |_t, s| button::Style {
-                        background: Some(Background::Color(if matches!(s, button::Status::Hovered) {
-                            pal.bg_hover
-                        } else {
-                            pal.bg_chrome
-                        })),
-                        text_color: pill_fg,
-                        border: Border {
-                            color: pal.border_subtle,
-                            width: 1.0,
-                            radius: 20.0.into(),
-                        },
-                        ..Default::default()
-                    })
-                    .on_press(UiMsg::ToggleFavoriteSticker),
-            )
-            .center_x(Length::Fill)
-            .padding([12, 0]),
-        ]
-        .align_x(Alignment::Center)
-        .spacing(8),
-    )
-    .width(Length::Fixed(320.0))
-    .padding(14)
-    .style(move |_| popover_box(pal));
-
-    container(card)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-}
-
-/// WhatsApp Web empty-chat-area right-click menu ("Select messages" / "Close chat") anchored at cursor.
-pub fn view_chat_area_context_menu_overlay<'a>(
-    pal: Palette,
-    anchor_x: f32,
-    anchor_y: f32,
-    win_w: f32,
-    win_h: f32,
-) -> Element<'a, UiMsg> {
-    let clamped_x = anchor_x.min((win_w - 220.0).max(16.0)).max(16.0);
-    let clamped_y = anchor_y.min((win_h - 116.0).max(16.0)).max(16.0);
-    let items = column![
-        menu_item(
-            pal,
-            icons::CHECK_ALL,
-            "Select messages",
-            UiMsg::ToggleMultiSelectMode,
-            pal.text_primary,
-        ),
-        menu_item(
-            pal,
-            icons::CLOSE,
-            "Close chat",
-            UiMsg::CloseChat,
-            pal.text_primary,
-        ),
-    ]
-    .spacing(2)
-    .padding(8);
-
-    container(
-        container(items)
-            .width(Length::Fixed(196.0))
-            .style(move |_| popover_box(pal)),
-    )
-    .padding(iced::Padding {
-        top: clamped_y,
-        right: 0.0,
-        bottom: 0.0,
-        left: clamped_x,
-    })
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
-}
-
-/// Right-click context menu for any chat row in the sidebar.
-pub fn view_chat_context_menu_overlay<'a>(
-    pal: Palette,
-    chat: &'a ChatRow,
-    anchor_x: f32,
-    anchor_y: f32,
-    win_w: f32,
-    win_h: f32,
-) -> Element<'a, UiMsg> {
-    let jid = chat.jid.clone();
-    let is_muted = chat.muted_until > 0;
-    let clean_title = if chat.name.contains('@') || chat.name.trim().is_empty() {
-        formatting::format_jid_human(chat.jid.as_str())
-    } else {
-        chat.name.clone()
-    };
-    let items = column![
-        text(clean_title)
-            .size(13)
-            .shaping(text::Shaping::Advanced)
-            .color(pal.accent),
-        divider(pal),
-        menu_item(
-            pal,
-            icons::PIN,
-            if chat.pinned { "Unpin chat" } else { "Pin chat" },
-            UiMsg::TogglePinChat(jid.clone()),
-            pal.text_primary,
-        ),
-        menu_item(
-            pal,
-            if is_muted { icons::BELL } else { icons::MUTE },
-            if is_muted { "Unmute notifications" } else { "Mute for 8 hours" },
-            UiMsg::SetChatMuteDuration(
-                jid.clone(),
-                if is_muted { MuteDuration::Unmute } else { MuteDuration::Hours8 },
+    let card = div()
+        .id("stk_prev_card")
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .w(px(320.0))
+        .p(px(16.0))
+        .rounded(px(16.0))
+        .bg(pal.bg_popover)
+        .border_1()
+        .border_color(pal.border_hairline)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(12.0))
+        .child(
+            div().w_full().flex().justify_end().child(
+                div()
+                    .id("stk_prev_close")
+                    .p(px(6.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.bg_hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sticker_preview = None;
+                        cx.notify();
+                    }))
+                    .child(
+                        svg()
+                            .path("icons/close.svg")
+                            .size(px(16.0))
+                            .text_color(pal.text_muted),
+                    ),
             ),
-            pal.text_primary,
-        ),
-        menu_item(
-            pal,
-            icons::MUTE,
-            "Mute for 1 week",
-            UiMsg::SetChatMuteDuration(jid.clone(), MuteDuration::Week1),
-            pal.text_primary,
-        ),
-        menu_item(
-            pal,
-            icons::MUTE,
-            "Mute always",
-            UiMsg::SetChatMuteDuration(jid.clone(), MuteDuration::Always),
-            pal.text_primary,
-        ),
-        menu_item(
-            pal,
-            icons::CHATS,
-            if chat.unread > 0 { "Mark as read" } else { "Mark as unread" },
-            UiMsg::ToggleChatUnread(jid.clone()),
-            pal.text_primary,
-        ),
-        menu_item(
-            pal,
-            icons::ARCHIVE,
-            if chat.archived { "Unarchive chat" } else { "Archive chat" },
-            UiMsg::ToggleArchiveChat(jid.clone()),
-            pal.text_primary,
-        ),
-        menu_item(
-            pal,
-            icons::STAR,
-            if chat.favorite { "Remove from Favorites" } else { "Add to Favorites" },
-            UiMsg::ToggleFavoriteChat(jid.clone()),
-            pal.text_primary,
-        ),
-    ]
-    .spacing(3)
-    .padding(10);
+        )
+        .child(sticker_image(app, &path, 220., pal))
+        .child(
+            div()
+                .flex()
+                .gap(px(8.0))
+                .child(if filehash.is_empty() {
+                    div().text_color(pal.text_muted).child("Checking favorites…").into_any_element()
+                } else {
+                    subtle_btn("stk_prev_fav", if is_fav { "Remove from Favorites" } else { "Add to Favorites" },
+                        pal, cx.listener(move |this, _, _, cx| {
+                            let Some((p, hash, target)) = &this.sticker_preview else { return };
+                            if p != &fav_path || target != &fav_target || hash.is_empty() { return; }
+                            let add = !this.favorite_sticker_hashes.contains(hash);
+                            this.sticker_action(fav_path.clone(), fav_target.clone(), Some(add), cx);
+                        })).into_any_element()
+                })
+                .child(primary_btn(
+                    "stk_prev_send",
+                    "Send",
+                    pal,
+                    cx.listener(move |this, _, _, cx| {
+                        this.sticker_action(p_send.clone(), jid.clone(), None, cx);
+                    }),
+                )),
+        );
 
-    let clamped_x = anchor_x.min((win_w - 264.0).max(16.0)).max(16.0);
-    let clamped_y = anchor_y.min((win_h - 320.0).max(16.0)).max(16.0);
-    container(
-        container(items)
-            .width(Length::Fixed(248.0))
-            .style(move |_| popover_box(pal)),
-    )
-    .padding(iced::Padding {
-        top: clamped_y,
-        right: 0.0,
-        bottom: 0.0,
-        left: clamped_x,
-    })
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+    div()
+        .id("stk_prev_scrim")
+        .occlude()
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x00000088))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.sticker_preview = None;
+                cx.notify();
+            }),
+        )
+        .child(card)
+        .into_any_element()
 }
 
-fn modal_footer<'a>(pal: Palette, submit_label: &'a str, submit_msg: UiMsg) -> Element<'a, UiMsg> {
-    row![
-        horizontal_space(),
-        button(text("Cancel").size(12).color(pal.text_muted))
-            .padding([7, 14])
-            .style(move |_t, s| ghost_btn(pal, s))
-            .on_press(UiMsg::OpenInlineModal(InlineModal::None)),
-        button(text(submit_label).size(12).color(pal.on_accent))
-            .padding([7, 16])
-            .style(move |_t, s| primary_btn(pal, s))
-            .on_press(submit_msg),
-    ]
-    .spacing(8)
-    .into()
-}
+// ============================================================================
+// 11. Floating Picture-in-Picture Video Mini-Player (`view_video_pip_overlay`)
+// ============================================================================
 
-fn floating_card<'a>(
+pub fn render_video_pip_overlay(
+    app: &WaGpuiApp,
     pal: Palette,
-    inner: impl Into<Element<'a, UiMsg>>,
-    w: f32,
-    h: f32,
-) -> Element<'a, UiMsg> {
-    container(inner)
-        .width(Length::Fixed(w))
-        .height(Length::Fixed(h))
-        .clip(true)
-        .style(move |_| popover_box(pal))
-        .into()
-}
-
-fn popover_box(pal: Palette) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(pal.bg_popover)),
-        border: Border {
-            color: pal.border_subtle,
-            width: 1.0,
-            radius: 14.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.36),
-            offset: Vector::new(0.0, 8.0),
-            blur_radius: 22.0,
-        },
-        ..Default::default()
-    }
-}
-
-fn divider<'a>(pal: Palette) -> Element<'a, UiMsg> {
-    container(text(""))
-        .width(Length::Fill)
-        .height(1)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(pal.border_subtle)),
-            ..Default::default()
-        })
-        .into()
-}
-
-fn menu_item<'a>(
-    pal: Palette,
-    svg_bytes: &'static [u8],
-    label: &'a str,
-    msg: UiMsg,
-    fg: Color,
-) -> Element<'a, UiMsg> {
-    button(
-        row![
-            icons::icon(svg_bytes, 16.0, fg),
-            text(label).size(13).color(fg),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(12),
-    )
-    .width(Length::Fill)
-    .padding([8, 12])
-    .style(move |_t, s| ghost_btn(pal, s))
-    .on_press(msg)
-    .into()
-}
-
-fn attach_row<'a>(
-    pal: Palette,
-    svg_bytes: &'static [u8],
-    icon_color: Color,
-    label: &'a str,
-    msg: UiMsg,
-) -> Element<'a, UiMsg> {
-    button(
-        row![
-            icons::icon(svg_bytes, 18.0, icon_color),
-            text(label).size(13).color(pal.text_primary),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(12),
-    )
-    .width(Length::Fill)
-    .padding([8, 12])
-    .style(move |_t, s| ghost_btn(pal, s))
-    .on_press(msg)
-    .into()
-}
-
-fn picker_tab<'a>(
-    pal: Palette,
-    label: &'a str,
-    mode: PickerMode,
-    active: PickerMode,
-) -> Element<'a, UiMsg> {
-    let is_active = mode == active;
-    button(text(label).size(12).color(if is_active { pal.accent } else { pal.text_muted }))
-        .padding([6, 16])
-        .style(move |_t, s| button::Style {
-            background: Some(Background::Color(if is_active {
-                pal.accent_dim
-            } else if matches!(s, button::Status::Hovered) {
-                pal.bg_hover
-            } else {
-                pal.bg_chrome
-            })),
-            text_color: if is_active { pal.accent } else { pal.text_muted },
-            border: Border {
-                radius: 14.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .on_press(UiMsg::SelectPickerMode(mode))
-        .into()
-}
-
-fn ghost_btn(pal: Palette, status: button::Status) -> button::Style {
-    let bg = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-        pal.bg_hover
-    } else {
-        Color::TRANSPARENT
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: pal.text_primary,
-        border: Border {
-            radius: 10.0.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    }
-}
-
-fn primary_btn(pal: Palette, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => Color { a: 0.88, ..pal.accent },
-        _ => pal.accent,
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: pal.on_accent,
-        border: Border {
-            radius: 8.0.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    }
-}
-
-fn input_style(pal: Palette, status: text_input::Status) -> text_input::Style {
-    text_input::Style {
-        background: Background::Color(pal.bg_chrome),
-        border: Border {
-            color: if matches!(status, text_input::Status::Focused) {
-                pal.accent
-            } else {
-                pal.border_subtle
-            },
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        icon: pal.text_muted,
-        placeholder: pal.text_muted,
-        value: pal.text_primary,
-        selection: pal.accent_dim,
-    }
-}
-
-fn ease_out_cubic(t: f32) -> f32 {
-    let clamped = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - clamped).powi(3)
-}
-
-/// Floating Picture-in-Picture mini-player for detached inline videos (bottom-right corner).
-pub fn view_video_pip_overlay<'a>(
-    pal: Palette,
-    vp: &'a InlineVideoPlayer,
-) -> Element<'a, UiMsg> {
-    let frame_view: Element<'a, UiMsg> = if let Some(h) = vp.current_handle() {
-        image(h.clone())
-            .content_fit(ContentFit::Contain)
-            .width(Length::Fixed(312.0))
-            .height(Length::Fixed(176.0))
-            .into()
-    } else {
-        container(icons::icon(icons::VIDEO, 26.0, pal.text_muted))
-            .center_x(Length::Fixed(312.0))
-            .center_y(Length::Fixed(176.0))
-            .into()
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let Some(vp) = app.video_pip_player.as_ref() else {
+        return div().into_any_element();
     };
     let pos = vp.position_secs();
     let dur = vp.duration_secs();
-    let card = container(
-        column![
-            row![
-                icons::icon(icons::VIDEO, 13.0, pal.accent),
-                text(format!(
-                    "PiP Video · {:02}:{:02} / {:02}:{:02}",
-                    pos / 60,
-                    pos % 60,
-                    dur / 60,
-                    dur % 60
-                ))
-                .size(11)
-                .color(pal.text_primary),
-                horizontal_space(),
-                button(text("Dock").size(10).color(pal.accent))
-                    .padding([2, 6])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::ToggleVideoPip),
-                button(icons::icon(icons::CLOSE, 13.0, pal.text_muted))
-                    .padding(3)
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::CloseVideoPip),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(6),
-            container(frame_view)
-                .width(Length::Fixed(312.0))
-                .height(Length::Fixed(176.0))
-                .clip(true)
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgb(0.03, 0.04, 0.05))),
-                    border: Border { radius: 8.0.into(), ..Default::default() },
-                    ..Default::default()
-                }),
-            slider(0.0..=1.0, vp.progress(), UiMsg::SeekVideo)
-                .step(0.01_f32)
-                .width(Length::Fixed(312.0)),
-            row![
-                button(
-                    row![
-                        icons::icon(
-                            if vp.playing { icons::PAUSE } else { icons::PLAY },
-                            12.0,
-                            pal.on_accent
+    let playing = vp.playing;
+    let muted = vp.muted;
+    let prog = vp.progress().clamp(0.0, 1.0);
+    let frame = vp.current_handle().cloned();
+
+    let mut scrub = div()
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .w_full()
+        .h(px(14.0));
+    for seg in 0..16usize {
+        let frac = (seg as f32 + 0.5) / 16.0;
+        scrub = scrub.child(
+            div()
+                .id(SharedString::from(format!("pip_scr_{seg}")))
+                .flex_1()
+                .h(px(4.0))
+                .rounded(px(2.0))
+                .bg(if frac <= prog {
+                    pal.accent
+                } else {
+                    pal.border_hairline
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(v) = this.video_pip_player.as_mut() {
+                        v.seek_fraction(frac);
+                        cx.notify();
+                    }
+                })),
+        );
+    }
+
+    div()
+        .absolute()
+        .right(px(18.0))
+        .bottom(px(18.0))
+        .w(px(332.0))
+        .p(px(10.0))
+        .rounded(px(12.0))
+        .bg(pal.bg_popover)
+        .border_1()
+        .border_color(pal.border_hairline)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            svg()
+                                .path("icons/video.svg")
+                                .size(px(13.0))
+                                .text_color(pal.accent),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(pal.text_primary)
+                                .child(format!(
+                                    "PiP · {:02}:{:02} / {:02}:{:02}",
+                                    pos / 60,
+                                    pos % 60,
+                                    dur / 60,
+                                    dur % 60
+                                )),
                         ),
-                        text(if vp.playing { "Pause" } else { "Play" })
-                            .size(11)
-                            .color(pal.on_accent),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(4),
                 )
-                .padding([4, 10])
-                .style(move |_t, s| primary_btn(pal, s))
-                .on_press(UiMsg::TogglePlayVideo(
-                    MessageId::new(vp.id.clone()),
-                    vp.path.clone(),
-                )),
-                button(
-                    text(if vp.muted {
-                        "Muted".to_string()
-                    } else {
-                        format!("Vol {}%", vp.volume_pct)
-                    })
-                    .size(10)
-                    .color(pal.text_primary),
-                )
-                .padding([4, 8])
-                .style(move |_t, s| ghost_btn(pal, s))
-                .on_press(UiMsg::ToggleVideoMute),
-                slider(
-                    0u8..=100u8,
-                    if vp.muted { 0 } else { vp.volume_pct },
-                    UiMsg::SetVideoVolume
-                )
-                .width(Length::Fill),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(8),
-        ]
-        .spacing(6),
-    )
-    .width(Length::Fixed(332.0))
-    .padding(10)
-    .style(move |_| popover_box(pal));
-
-    container(column![vertical_space(), row![horizontal_space(), card]].padding(18))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-}
-
-fn signal_quality_bars<'a>(pal: Palette, bars: u8) -> Element<'a, UiMsg> {
-    let active = bars.clamp(1, 4);
-    let color_ok = if active >= 3 {
-        pal.accent
-    } else if active == 2 {
-        Color::from_rgb(0.95, 0.76, 0.25)
-    } else {
-        pal.danger
-    };
-    let mut r = row![].spacing(2).align_y(Alignment::End);
-    for i in 1..=4u8 {
-        let h = 4.0 + (i as f32 * 2.5);
-        let c = if i <= active { color_ok } else { pal.border_subtle };
-        r = r.push(
-            container(text(""))
-                .width(Length::Fixed(3.0))
-                .height(Length::Fixed(h))
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(c)),
-                    border: Border { radius: 1.5.into(), ..Default::default() },
-                    ..Default::default()
-                }),
-        );
-    }
-    r.into()
-}
-
-/// Floating VoIP Call HUD rendered non-intrusively at the top-right during incoming or active calls.
-#[allow(clippy::too_many_arguments)]
-pub fn view_call_hud_overlay<'a>(
-    pal: Palette,
-    incoming: Option<&'a IncomingCallOffer>,
-    active: Option<&'a ActiveCallState>,
-    remote_video_frame: Option<&'a image::Handle>,
-    local_video_frame: Option<&'a image::Handle>,
-    call_minimized: bool,
-    pip_pos: (f32, f32),
-    now_secs: i64,
-    motion_phase: f32,
-) -> Option<Element<'a, UiMsg>> {
-    if let Some(offer) = incoming {
-        let cid_acc = offer.call_id.clone();
-        let cid_rej = offer.call_id.clone();
-        let label = if offer.is_video {
-            "Incoming video call"
-        } else if offer.is_group {
-            "Incoming group voice call"
-        } else {
-            "Incoming voice call"
-        };
-        let card = container(
-            row![
-                container(icons::icon(icons::CALLS, 20.0, pal.on_accent))
-                    .center_x(Length::Fixed(40.0))
-                    .center_y(Length::Fixed(40.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.accent)),
-                        border: Border { radius: 20.0.into(), ..Default::default() },
-                        ..Default::default()
-                    }),
-                column![
-                    text(label).size(12).color(pal.accent),
-                    text(crate::formatting::format_jid_human(&offer.from_jid))
-                        .size(14)
-                        .color(pal.text_primary),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-                button(text("Accept").size(12).color(pal.on_accent))
-                    .padding([8, 14])
-                    .style(move |_t, _s| button::Style {
-                        background: Some(Background::Color(pal.accent)),
-                        text_color: pal.on_accent,
-                        border: Border { radius: 14.0.into(), ..Default::default() },
-                        ..Default::default()
-                    })
-                    .on_press(UiMsg::AcceptIncomingCall(cid_acc)),
-                button(text("Decline").size(12).color(Color::WHITE))
-                    .padding([8, 14])
-                    .style(move |_t, _s| button::Style {
-                        background: Some(Background::Color(pal.danger)),
-                        text_color: Color::WHITE,
-                        border: Border { radius: 14.0.into(), ..Default::default() },
-                        ..Default::default()
-                    })
-                    .on_press(UiMsg::RejectIncomingCall(cid_rej)),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(12),
-        )
-        .width(Length::Fixed(420.0))
-        .padding([12, 16])
-        .style(move |_| popover_box(pal));
-        return Some(
-            container(column![row![horizontal_space(), card], vertical_space()].padding(18))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-        );
-    }
-
-    if let Some(call) = active {
-        let elapsed = (now_secs - call.started_at).max(0);
-        let timer = format!("{:02}:{:02}", elapsed / 60, elapsed % 60);
-        let muted = call.muted;
-        let hand = call.hand_raised;
-        let sharing = call.screen_sharing;
-        let approval = call.approval_required;
-        let video_sending = call.video_sending;
-        let peer_speaking = call.peer_speaking;
-        let local_speaking = call.local_speaking;
-        let next_source = match call.video_source_mode {
-            VoipVideoSourceMode::Camera => VoipVideoSourceMode::ScreenShare,
-            VoipVideoSourceMode::ScreenShare => VoipVideoSourceMode::Camera,
-        };
-
-        if call_minimized {
-            let border_col = if peer_speaking || local_speaking {
-                pal.accent
-            } else {
-                pal.border_subtle
-            };
-            let mut pip_col = column![
-                mouse_area(
-                    row![
-                        container(icons::icon(icons::CALLS, 14.0, pal.on_accent))
-                            .center_x(Length::Fixed(26.0))
-                            .center_y(Length::Fixed(26.0))
-                            .style(move |_| container::Style {
-                                background: Some(Background::Color(pal.accent)),
-                                border: Border { radius: 13.0.into(), ..Default::default() },
-                                ..Default::default()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(subtle_btn(
+                            "pip_dock",
+                            "Dock",
+                            pal,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(v) = this.video_pip_player.take() {
+                                    this.lightbox_path = Some(v.path.clone());
+                                    this.lightbox_video_player = Some(v);
+                                    cx.notify();
+                                }
                             }),
-                        column![
-                            text(&call.peer_name).size(12).color(pal.text_primary),
-                            row![
-                                signal_quality_bars(pal, call.quality_bars),
-                                text(format!(
-                                    "{timer}{}",
-                                    if peer_speaking {
-                                        " · Speaking"
-                                    } else if local_speaking {
-                                        " · You"
-                                    } else {
-                                        ""
-                                    }
-                                ))
-                                .size(10)
-                                .color(pal.accent),
-                            ]
-                            .align_y(Alignment::Center)
-                            .spacing(5),
-                        ]
-                        .spacing(1)
-                        .width(Length::Fill),
-                        button(text("Expand").size(10).color(pal.accent))
-                            .padding([3, 7])
-                            .style(move |_t, s| ghost_btn(pal, s))
-                            .on_press(UiMsg::ToggleCallMinimized),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(8),
-                )
-                .on_press(UiMsg::StartDragCallPip)
-                .interaction(mouse::Interaction::Grab),
-            ]
-            .spacing(8);
-
-            if let Some(vhandle) = remote_video_frame {
-                pip_col = pip_col.push(
-                    container(
-                        image(vhandle.clone())
-                            .content_fit(ContentFit::Cover)
-                            .width(Length::Fill)
-                            .height(Length::Fixed(132.0)),
-                    )
-                    .width(Length::Fill)
-                    .height(Length::Fixed(132.0))
-                    .clip(true)
-                    .style(|_| container::Style {
-                        background: Some(Background::Color(Color::from_rgb(0.04, 0.05, 0.06))),
-                        border: Border { radius: 8.0.into(), ..Default::default() },
-                        ..Default::default()
+                        ))
+                        .child(subtle_btn(
+                            "pip_close",
+                            "×",
+                            pal,
+                            cx.listener(|this, _, _, cx| {
+                                this.video_pip_player = None;
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .w(px(312.0))
+                .h(px(176.0))
+                .rounded(px(8.0))
+                .overflow_hidden()
+                .bg(rgb(0x080A0C))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(if let Some(h) = frame {
+                    img(h)
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element()
+                } else {
+                    svg()
+                        .path("icons/video.svg")
+                        .size(px(28.0))
+                        .text_color(pal.text_muted)
+                        .into_any_element()
+                }),
+        )
+        .child(scrub)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(primary_btn(
+                    "pip_play",
+                    if playing { "Pause" } else { "Play" },
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(v) = this.video_pip_player.as_mut() {
+                            v.toggle_play();
+                        }
+                        this.ensure_motion_loop_if_needed(cx);
+                        cx.notify();
                     }),
+                ))
+                .child(subtle_btn(
+                    "pip_mute",
+                    if muted { "Muted" } else { "Mute" },
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(v) = this.video_pip_player.as_mut() {
+                            v.toggle_mute();
+                        }
+                        cx.notify();
+                    }),
+                )),
+        )
+        .into_any_element()
+}
+
+// ============================================================================
+// 12. VoIP Call HUD Overlay (`view_call_hud_overlay`)
+// ============================================================================
+
+pub fn render_call_overlay(
+    app: &WaGpuiApp,
+    pal: Palette,
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    if let Some(inc) = &app.incoming_call {
+        let cid_acc = inc.call_id.clone();
+        let cid_rej = inc.call_id.clone();
+        let caller = app.resolve_contact_label(&inc.from_jid);
+        let card = div()
+            .absolute()
+            .top(px(24.0))
+            .right(px(24.0))
+            .w(px(340.0))
+            .p(px(16.0))
+            .rounded(px(16.0))
+            .bg(pal.bg_popover)
+            .border_1()
+            .border_color(pal.accent)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(12.0))
+            .child(canvas_fx::call_pulse_rings(
+                "inc_call_rings",
+                pal,
+                app.settings.reduced_motion,
+            ))
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(pal.text_primary)
+                    .child(format!(
+                        "Incoming {} Call · {caller}",
+                        if inc.is_video { "Video" } else { "Voice" }
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .child(primary_btn(
+                        "call_accept",
+                        "Accept",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::AcceptIncomingCall {
+                                call_id: cid_acc.clone(),
+                            });
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        "call_reject",
+                        "Decline",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::RejectIncomingCall {
+                                call_id: cid_rej.clone(),
+                            });
+                        }),
+                    )),
+            )
+            .into_any_element();
+        return canvas_fx::pop_in_overlay("incoming_call_anim", card, app.settings.reduced_motion);
+    }
+
+    let Some(call) = &app.active_call else {
+        return div().into_any_element();
+    };
+
+    // Minimized floating mini Call HUD pill in top-right!
+    if app.call_hud_minimized {
+        let is_muted = call.muted;
+        return div()
+            .absolute()
+            .top(px(16.0))
+            .right(px(20.0))
+            .w(px(320.0))
+            .p(px(12.0))
+            .rounded(px(14.0))
+            .bg(pal.bg_popover)
+            .border_1()
+            .border_color(pal.accent)
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(pal.text_primary)
+                            .child(call.peer_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(pal.accent)
+                            .child(call.status_text.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(subtle_btn(
+                        "mini_call_mute",
+                        if is_muted { "Unmute" } else { "Mute" },
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::ToggleCallMute { muted: !is_muted });
+                        }),
+                    ))
+                    .child(primary_btn(
+                        "mini_call_exp",
+                        "Expand",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.call_hud_minimized = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .id("mini_call_end")
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(pal.danger)
+                            .text_size(px(11.5))
+                            .text_color(rgb(0xFFFFFF))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.send_cmd(WaCommand::HangupCall);
+                            }))
+                            .child("End"),
+                    ),
+            )
+            .into_any_element();
+    }
+
+    let mut grid = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_center()
+        .gap(px(12.0))
+        .flex_1()
+        .p(px(20.0));
+
+    if app.call_remote_frames.is_empty() {
+        grid = grid.child(
+            div()
+                .w(px(360.0))
+                .h(px(260.0))
+                .rounded(px(16.0))
+                .bg(pal.bg_list)
+                .border_1()
+                .border_color(pal.border_hairline)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .child(canvas_fx::call_pulse_rings(
+                    "act_call_rings",
+                    pal,
+                    app.settings.reduced_motion,
+                ))
+                .child(
+                    div()
+                        .text_size(px(20.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(pal.text_primary)
+                        .child(call.peer_name.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(pal.accent)
+                        .child(call.status_text.clone()),
+                ),
+        );
+    } else {
+        let tile_w = if app.call_remote_frames.len() <= 1 {
+            680.0
+        } else if app.call_remote_frames.len() <= 4 {
+            380.0
+        } else {
+            260.0
+        };
+        let tile_h = tile_w * 0.62;
+        for (pjid, frame) in &app.call_remote_frames {
+            let label = app.resolve_contact_label(pjid);
+            grid = grid.child(
+                div()
+                    .relative()
+                    .w(px(tile_w))
+                    .h(px(tile_h))
+                    .rounded(px(14.0))
+                    .overflow_hidden()
+                    .bg(rgb(0x0B0C0D))
+                    .child(img(frame.clone()).size_full().object_fit(ObjectFit::Cover))
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(8.0))
+                            .left(px(10.0))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(8.0))
+                            .bg(rgba(0x00000099))
+                            .text_size(px(12.0))
+                            .text_color(rgb(0xFFFFFF))
+                            .child(label),
+                    ),
+            );
+        }
+    }
+
+    let is_muted = call.muted;
+    let screen_on = call.screen_sharing;
+    let hand_up = call.hand_raised;
+    let approval_req = call.approval_required;
+    let video_sending = call.video_sending;
+    let wr_list = call.waiting_users.clone();
+
+    div()
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x0B1014F2))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(22.0))
+                .py(px(12.0))
+                .bg(rgba(0x00000066))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            svg()
+                                .path("icons/lock.svg")
+                                .size(px(14.0))
+                                .text_color(pal.accent),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(0xFFFFFF))
+                                .child(format!("{} · End-to-end encrypted", call.peer_name)),
+                        ),
+                )
+                .child(subtle_btn(
+                    "call_minimize",
+                    "Minimize",
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        this.call_hud_minimized = true;
+                        cx.notify();
+                    }),
+                )),
+        )
+        .when(!wr_list.is_empty(), |d| {
+            let mut wr_bar = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(20.0))
+                .py(px(8.0))
+                .bg(pal.bg_popover);
+            for (ix, peer) in wr_list.into_iter().enumerate() {
+                let p_acc = peer.clone();
+                let p_rej = peer.clone();
+                wr_bar = wr_bar
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(pal.text_primary)
+                            .child(format!("Waiting room: {peer}")),
+                    )
+                    .child(primary_btn(
+                        SharedString::from(format!("wr_acc_{ix}")),
+                        "Admit",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::AdmitCallWaitingUser(p_acc.clone()));
+                        }),
+                    ))
+                    .child(subtle_btn(
+                        SharedString::from(format!("wr_rej_{ix}")),
+                        "Deny",
+                        pal,
+                        cx.listener(move |this, _, _, _| {
+                            this.send_cmd(WaCommand::DenyCallWaitingUser(p_rej.clone()));
+                        }),
+                    ));
+            }
+            d.child(wr_bar)
+        })
+        .child(grid)
+        .when_some(app.call_local_frame.as_ref(), |d, local_h| {
+            d.child(
+                div()
+                    .absolute()
+                    .bottom(px(88.0))
+                    .right(px(24.0))
+                    .w(px(192.0))
+                    .h(px(114.0))
+                    .rounded(px(12.0))
+                    .overflow_hidden()
+                    .border_2()
+                    .border_color(pal.accent)
+                    .child(
+                        img(local_h.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    ),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .py(px(16.0))
+                .bg(rgba(0x00000080))
+                .child(choice_chip(
+                    "call_mute",
+                    if is_muted { "Unmute" } else { "Mute" },
+                    is_muted,
+                    pal,
+                    cx.listener(move |this, _, _, _| {
+                        this.send_cmd(WaCommand::ToggleCallMute { muted: !is_muted });
+                    }),
+                ))
+                .child(subtle_btn(
+                    "call_cam",
+                    "Camera",
+                    pal,
+                    cx.listener(|this, _, _, _| {
+                        this.send_cmd(WaCommand::SwitchCallVideoSource(
+                            VoipVideoSourceMode::Camera,
+                        ));
+                    }),
+                ))
+                .when(video_sending, |d| {
+                    d.child(subtle_btn(
+                        "call_vstop",
+                        "Stop Video",
+                        pal,
+                        cx.listener(|this, _, _, _| {
+                            this.send_cmd(WaCommand::StopCallVideo);
+                        }),
+                    ))
+                })
+                .child(choice_chip(
+                    "call_wr_toggle",
+                    if approval_req {
+                        "Waiting Room: ON"
+                    } else {
+                        "Waiting Room"
+                    },
+                    approval_req,
+                    pal,
+                    cx.listener(move |this, _, _, _| {
+                        this.send_cmd(WaCommand::SetCallApprovalRequired(!approval_req));
+                    }),
+                ))
+                .child(choice_chip(
+                    "call_scr",
+                    if screen_on {
+                        "Stop Share"
+                    } else {
+                        "Share Screen"
+                    },
+                    screen_on,
+                    pal,
+                    cx.listener(move |this, _, _, _| {
+                        this.send_cmd(WaCommand::SetCallScreenShare(!screen_on));
+                    }),
+                ))
+                .child(choice_chip(
+                    "call_hand",
+                    if hand_up { "Lower Hand" } else { "Raise Hand" },
+                    hand_up,
+                    pal,
+                    cx.listener(move |this, _, _, _| {
+                        this.send_cmd(WaCommand::SetCallHandRaised(!hand_up));
+                    }),
+                ))
+                .child(subtle_btn(
+                    "call_rx",
+                    "React",
+                    pal,
+                    cx.listener(|this, _, _, _| {
+                        this.send_cmd(WaCommand::SendCallReaction("❤️".into()));
+                    }),
+                ))
+                .child(subtle_btn(
+                    "call_vup",
+                    "Upgrade Video",
+                    pal,
+                    cx.listener(|this, _, _, _| {
+                        this.send_cmd(WaCommand::UpgradeCallToVideo);
+                    }),
+                ))
+                .child(subtle_btn(
+                    "call_vacc",
+                    "Accept Video",
+                    pal,
+                    cx.listener(|this, _, _, _| {
+                        this.send_cmd(WaCommand::AcceptCallVideoUpgrade);
+                    }),
+                ))
+                .child(
+                    div()
+                        .id("call_hangup")
+                        .px(px(20.0))
+                        .py(px(9.0))
+                        .rounded_full()
+                        .bg(pal.danger)
+                        .text_size(px(13.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.send_cmd(WaCommand::HangupCall);
+                        }))
+                        .child("End Call"),
+                ),
+        )
+        .into_any_element()
+}
+
+// ============================================================================
+// 13. Right-Click Context Menus (`Chat`, `ChatArea`, `Message`)
+// ============================================================================
+
+pub fn render_context_menu_overlay(
+    app: &WaGpuiApp,
+    pal: Palette,
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let Some(state) = app.context_menu.clone() else {
+        return div().into_any_element();
+    };
+
+    let menu_item = |id: &'static str,
+                     label: &'static str,
+                     danger: bool,
+                     handler: Box<dyn Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static>|
+     -> AnyElement {
+        div()
+            .id(id)
+            .px(px(14.0))
+            .py(px(7.0))
+            .rounded(px(6.0))
+            .text_size(px(13.0))
+            .text_color(if danger { pal.danger } else { pal.text_primary })
+            .cursor_pointer()
+            .hover(|s| s.bg(pal.bg_hover))
+            .on_click(move |ev, w, cx| handler(ev, w, cx))
+            .child(label)
+            .into_any_element()
+    };
+
+    let (pos, menu_box) = match state {
+        ContextMenuState::Chat { jid, pos } => {
+            let chat_row = app.chats.iter().find(|c| c.jid == jid);
+            let is_pinned = chat_row.is_some_and(|c| c.pinned);
+            let is_archived = chat_row.is_some_and(|c| c.archived);
+            let is_fav = chat_row.is_some_and(|c| c.favorite);
+            let is_locked = chat_row.is_some_and(|c| c.locked);
+            let is_muted = chat_row.is_some_and(|c| c.muted_until > 0);
+            let j1 = jid.clone();
+            let j2 = jid.clone();
+            let j3 = jid.clone();
+            let j4 = jid.clone();
+            let j5 = jid.clone();
+            let j6 = jid.clone();
+            let j6w = jid.clone();
+            let j6a = jid.clone();
+            let j7 = jid.clone();
+            let j8 = jid.clone();
+            let j_sp = jid.clone();
+            let box_el = div()
+                .flex()
+                .flex_col()
+                .w(px(224.0))
+                .p(px(6.0))
+                .rounded(px(10.0))
+                .bg(pal.bg_popover)
+                .border_1()
+                .border_color(pal.border_hairline)
+                .shadow_lg()
+                .when(app.settings.split_pane_enabled, |d| {
+                    d.child(menu_item(
+                        "ctx_chat_split",
+                        "Open in Split Pane",
+                        false,
+                        Box::new(cx.listener(move |this, _, window, cx| {
+                            this.open_chat(j_sp.clone(), true, window, cx);
+                            this.context_menu = None;
+                            cx.notify();
+                        })),
+                    ))
+                })
+                .child(menu_item(
+                    "ctx_chat_pin",
+                    if is_pinned { "Unpin chat" } else { "Pin chat" },
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        let next_pinned = this.chats.iter_mut().find(|c| c.jid == j1).map(|c| {
+                            c.pinned = !c.pinned;
+                            c.pinned
+                        });
+                        if let Some(pinned) = next_pinned {
+                            let _ = this.store.set_chat_pinned(&j1, pinned);
+                            this.send_cmd(WaCommand::PinChat {
+                                chat_jid: j1.clone(),
+                                pinned,
+                            });
+                        }
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ))
+                .child(menu_item(
+                    "ctx_chat_mute8",
+                    if is_muted {
+                        "Unmute notifications"
+                    } else {
+                        "Mute for 8 hours"
+                    },
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        let until = if is_muted {
+                            None
+                        } else {
+                            Some((crate::ui::app::now_secs() + 8 * 3600) * 1000)
+                        };
+                        let _ = this.store.set_chat_muted_until(&j6, until.unwrap_or(0));
+                        if let Some(c) = this.chats.iter_mut().find(|c| c.jid == j6) {
+                            c.muted_until = until.unwrap_or(0);
+                        }
+                        this.send_cmd(WaCommand::MuteChat {
+                            chat_jid: j6.clone(),
+                            muted_until_ms: until,
+                        });
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ))
+                .child(menu_item(
+                    "ctx_chat_mute1w",
+                    "Mute for 1 week",
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        let until = (crate::ui::app::now_secs() + 7 * 86_400) * 1000;
+                        let _ = this.store.set_chat_muted_until(&j6w, until);
+                        this.send_cmd(WaCommand::MuteChat {
+                            chat_jid: j6w.clone(),
+                            muted_until_ms: Some(until),
+                        });
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ))
+                .child(menu_item(
+                    "ctx_chat_mute_all",
+                    "Mute always",
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        let until = -1;
+                        let _ = this.store.set_chat_muted_until(&j6a, until);
+                        this.send_cmd(WaCommand::MuteChat {
+                            chat_jid: j6a.clone(),
+                            muted_until_ms: Some(until),
+                        });
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ))
+                .child(menu_item(
+                    "ctx_chat_arch",
+                    if is_archived {
+                        "Unarchive chat"
+                    } else {
+                        "Archive chat"
+                    },
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        let next_archived = this.chats.iter_mut().find(|c| c.jid == j2).map(|c| {
+                            c.archived = !c.archived;
+                            this.sidebar_rows = None;
+                            c.archived
+                        });
+                        if let Some(archived) = next_archived {
+                            let _ = this.store.set_chat_archived(&j2, archived);
+                            this.send_cmd(WaCommand::ArchiveChat {
+                                chat_jid: j2.clone(),
+                                archived,
+                            });
+                        }
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ))
+                .child(menu_item(
+                    "ctx_chat_fav",
+                    if is_fav {
+                        "Remove from Favorites"
+                    } else {
+                        "Add to Favorites"
+                    },
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.toggle_chat_favorite(&j3, cx);
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ))
+                .child(menu_item(
+                    "ctx_chat_lock",
+                    if is_locked {
+                        "Unlock chat"
+                    } else {
+                        "Lock chat"
+                    },
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.toggle_chat_locked(&j4, cx);
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ))
+                .child(menu_item(
+                    "ctx_chat_unread",
+                    "Mark as unread",
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        let _ = this.store.set_chat_unread(&j5, 1);
+                        if let Some(c) = this.chats.iter_mut().find(|c| c.jid == j5) {
+                            c.unread = c.unread.max(1);
+                            this.sidebar_rows = None;
+                        }
+                        this.refresh_tray_unread();
+                        this.send_cmd(WaCommand::MarkChatRead {
+                            chat_jid: j5.clone(),
+                            message_ids: Vec::new(),
+                            read: false,
+                        });
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ))
+                .child(menu_item(
+                    "ctx_chat_clear",
+                    "Clear messages",
+                    true,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        let _ = this.store.clear_chat_messages(&j7);
+                        this.send_cmd(WaCommand::ClearChat {
+                            chat_jid: j7.clone(),
+                        });
+                        if this.selected_jid.as_ref() == Some(&j7) {
+                            this.messages.clear();
+                            this.message_list_state.reset(0);
+                        }
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ))
+                .child(menu_item(
+                    "ctx_chat_del",
+                    "Delete chat",
+                    true,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        let _ = this.store.delete_chat(&j8);
+                        this.chats.retain(|c| c.jid != j8);
+                        this.sidebar_rows = None;
+                        this.send_cmd(WaCommand::DeleteChat {
+                            chat_jid: j8.clone(),
+                        });
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ));
+            (pos, box_el)
+        }
+        ContextMenuState::ChatArea { pos } => {
+            let box_el = div()
+                .flex()
+                .flex_col()
+                .w(px(196.0))
+                .p(px(6.0))
+                .rounded(px(10.0))
+                .bg(pal.bg_popover)
+                .border_1()
+                .border_color(pal.border_hairline)
+                .shadow_lg()
+                .child(menu_item(
+                    "ctx_area_select",
+                    "Select messages",
+                    false,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.multi_select_mode = true;
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ))
+                .child(menu_item(
+                    "ctx_area_close",
+                    "Close chat",
+                    false,
+                    Box::new(cx.listener(|this, _, window, cx| this.close_active_chat(window, cx))),
+                ));
+            (pos, box_el)
+        }
+        ContextMenuState::Message {
+            msg_id,
+            chat_jid,
+            body,
+            outgoing,
+            starred,
+            ts,
+            pos,
+        } => {
+            let mut react_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(8.0))
+                .py(px(6.0))
+                .border_b_1()
+                .border_color(pal.border_hairline);
+            let ctx_rx = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+            emoji_sprites::warm_batch(ctx_rx);
+            for (idx, em) in ctx_rx.iter().enumerate() {
+                let e_str = (*em).to_string();
+                let mid = msg_id.clone();
+                react_row = react_row.child(
+                    div()
+                        .id(SharedString::from(format!("ctx_rx_{idx}")))
+                        .px(px(4.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.bg_hover))
+                        .on_click(chat_listener(cx, &chat_jid, move |this, _, _, cx| {
+                            this.send_reaction(&mid, &e_str, cx);
+                            this.context_menu = None;
+                            cx.notify();
+                        }))
+                        .child(emoji_sprites::render_emoji_cached_gpui(em, 18.0)),
                 );
             }
-
-            pip_col = pip_col.push(
-                row![
-                    button(icons::icon(
-                        if muted { icons::MIC_OFF } else { icons::MIC },
-                        14.0,
-                        if muted { pal.danger } else { pal.text_primary },
-                    ))
-                    .padding([6, 10])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::ToggleCallMute),
-                    button(icons::icon(
-                        if video_sending { icons::VIDEO_OFF } else { icons::VIDEO },
-                        14.0,
-                        if video_sending { pal.accent } else { pal.text_primary },
-                    ))
-                    .padding([6, 10])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(if video_sending {
-                        UiMsg::StopCallVideo
-                    } else {
-                        UiMsg::UpgradeCallToVideo
-                    }),
-                    horizontal_space(),
-                    button(
-                        row![
-                            icons::icon(icons::PHONE_HANGUP, 13.0, Color::WHITE),
-                            text("End").size(11).color(Color::WHITE),
-                        ]
-                        .align_y(Alignment::Center)
-                        .spacing(4),
-                    )
-                    .padding([5, 10])
-                    .style(move |_t, _s| button::Style {
-                        background: Some(Background::Color(pal.danger)),
-                        text_color: Color::WHITE,
-                        border: Border { radius: 12.0.into(), ..Default::default() },
-                        ..Default::default()
-                    })
-                    .on_press(UiMsg::HangupCall),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(6),
-            );
-
-            let pip_card = container(pip_col)
-                .width(Length::Fixed(296.0))
-                .padding([10, 12])
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(pal.bg_popover)),
-                    border: Border {
-                        color: border_col,
-                        width: if peer_speaking || local_speaking { 2.0 } else { 1.0 },
-                        radius: 14.0.into(),
-                    },
-                    shadow: Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
-                        offset: Vector::new(0.0, 8.0),
-                        blur_radius: 22.0,
-                    },
-                    ..Default::default()
-                });
-
-            let left_pad = pip_pos.0.max(12.0);
-            let top_pad = pip_pos.1.max(12.0);
-            return Some(
-                container(pip_card)
-                    .padding(iced::Padding {
-                        top: top_pad,
-                        right: 0.0,
-                        bottom: 0.0,
-                        left: left_pad,
-                    })
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into(),
-            );
-        }
-
-        let mut hud_col = column![
-            row![
-                stack![
-                    crate::ui::canvas_fx::call_pulse_rings(
-                        if peer_speaking { pal.accent } else { pal.text_muted },
-                        motion_phase,
-                        46.0,
-                    ),
-                    container(
-                        container(icons::icon(icons::CALLS, 17.0, pal.on_accent))
-                            .center_x(Length::Fixed(34.0))
-                            .center_y(Length::Fixed(34.0))
-                            .style(move |_| container::Style {
-                                background: Some(Background::Color(pal.accent)),
-                                border: Border {
-                                    color: if peer_speaking { Color::WHITE } else { Color::TRANSPARENT },
-                                    width: if peer_speaking { 2.0 } else { 0.0 },
-                                    radius: 17.0.into(),
-                                },
-                                ..Default::default()
-                            }),
-                    )
-                    .center_x(Length::Fixed(46.0))
-                    .center_y(Length::Fixed(46.0)),
-                ]
-                .width(Length::Fixed(46.0))
-                .height(Length::Fixed(46.0)),
-                column![
-                    text(&call.peer_name).size(14).color(pal.text_primary),
-                    row![
-                        signal_quality_bars(pal, call.quality_bars),
-                        text(format!(
-                            "{} · {timer}{}{}{}{}{}",
-                            call.status_text,
-                            if call.bitrate_kbps > 0 {
-                                format!(" · {} kbps", call.bitrate_kbps)
-                            } else if call.rtp_packets > 0 {
-                                format!(" · {} pkts", call.rtp_packets)
+            let m_rep = msg_id.clone();
+            let b_rep = body.clone();
+            let m_ed = msg_id.clone();
+            let b_ed = body.clone();
+            let m_fwd = msg_id.clone();
+            let b_fwd = body.clone();
+            let m_pin = msg_id.clone();
+            let b_pin = body.clone();
+            let m_star = msg_id.clone();
+            let c_star = chat_jid.clone();
+            let m_sel = msg_id.as_str().to_string();
+            let b_copy = body.clone();
+            let m_info = msg_id.clone();
+            let m_del = msg_id.clone();
+            let c_del = chat_jid.clone();
+            let m_rev = msg_id.clone();
+            let c_rev = chat_jid.clone();
+            let mut box_el = div()
+                .flex()
+                .flex_col()
+                .w(px(224.0))
+                .p(px(6.0))
+                .rounded(px(10.0))
+                .bg(pal.bg_popover)
+                .border_1()
+                .border_color(pal.border_hairline)
+                .shadow_lg()
+                .child(react_row)
+                .child(menu_item(
+                    "ctx_msg_reply",
+                    "Reply",
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.reply_target = Some(crate::types::ReplyQuote {
+                            message_id: m_rep.as_str().to_string(),
+                            sender: if outgoing {
+                                "You".into()
                             } else {
-                                String::new()
+                                "Contact".into()
                             },
-                            if call.packet_loss_pct > 2 {
-                                format!(" · {}% loss", call.packet_loss_pct)
-                            } else {
-                                String::new()
-                            },
-                            if call.peer_muted { " · Peer muted" } else { "" },
-                            if call.peer_hand_raised { " · Hand raised" } else { "" },
-                            call.last_reaction
-                                .as_deref()
-                                .map(|r| format!(" · {r}"))
-                                .unwrap_or_default()
-                        ))
-                        .size(11)
-                        .color(pal.accent),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(6),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-                button(text("Mini PiP").size(11).color(pal.text_muted))
-                    .padding([6, 10])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::ToggleCallMinimized),
-                button(
-                    row![
-                        icons::icon(if muted { icons::MIC_OFF } else { icons::MIC }, 14.0, pal.text_primary),
-                        text(if muted { "Unmute" } else { "Mute" }).size(12).color(pal.text_primary),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(6),
-                )
-                .padding([7, 12])
-                .style(move |_t, s| button::Style {
-                    background: Some(Background::Color(if muted {
-                        pal.accent_dim
-                    } else if matches!(s, button::Status::Hovered) {
-                        pal.bg_hover
-                    } else {
-                        pal.bg_chrome
+                            preview: b_rep.clone(),
+                        });
+                        this.context_menu = None;
+                        cx.notify();
                     })),
-                    text_color: pal.text_primary,
-                    border: Border { color: pal.border_subtle, width: 1.0, radius: 14.0.into() },
-                    ..Default::default()
-                })
-                .on_press(UiMsg::ToggleCallMute),
-                button(
-                    row![
-                        icons::icon(icons::PHONE_HANGUP, 14.0, Color::WHITE),
-                        text("End").size(12).color(Color::WHITE),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(5),
-                )
-                .padding([7, 12])
-                .style(move |_t, _s| button::Style {
-                    background: Some(Background::Color(pal.danger)),
-                    text_color: Color::WHITE,
-                    border: Border { radius: 14.0.into(), ..Default::default() },
-                    ..Default::default()
-                })
-                .on_press(UiMsg::HangupCall),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(10),
-            row![
-                button(
-                    row![
-                        icons::icon(
-                            if video_sending { icons::VIDEO_OFF } else { icons::VIDEO },
-                            13.0,
-                            if video_sending { pal.on_accent } else { pal.text_primary },
-                        ),
-                        text(if video_sending { "Stop Video" } else { "Video" })
-                            .size(11)
-                            .color(if video_sending { pal.on_accent } else { pal.text_primary }),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(4),
-                )
-                .padding([4, 9])
-                .style(move |_t, s| if video_sending { primary_btn(pal, s) } else { ghost_btn(pal, s) })
-                .on_press(if video_sending {
-                    UiMsg::StopCallVideo
-                } else {
-                    UiMsg::UpgradeCallToVideo
-                }),
-                button(text(if hand { "Lower hand" } else { "Raise hand" }).size(11).color(if hand { pal.on_accent } else { pal.text_primary }))
-                    .padding([4, 9])
-                    .style(move |_t, s| if hand { primary_btn(pal, s) } else { ghost_btn(pal, s) })
-                    .on_press(UiMsg::ToggleCallHandRaised),
-                button(
-                    row![
-                        icons::icon(icons::SCREEN_SHARE, 13.0, if sharing { pal.on_accent } else { pal.text_primary }),
-                        text(if sharing { "Stop share" } else { "Screen share" })
-                            .size(11)
-                            .color(if sharing { pal.on_accent } else { pal.text_primary }),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(4),
-                )
-                    .padding([4, 9])
-                    .style(move |_t, s| if sharing { primary_btn(pal, s) } else { ghost_btn(pal, s) })
-                    .on_press(UiMsg::ToggleCallScreenShare),
-                if video_sending {
-                    Element::from(
-                        row![
-                            button(
-                                text(format!("Switch to {}", next_source.label()))
-                                    .size(11)
-                                    .color(pal.accent),
-                            )
-                            .padding([4, 9])
-                            .style(move |_t, s| ghost_btn(pal, s))
-                            .on_press(UiMsg::SwitchCallVideoSource(next_source)),
-                            button(text("Rotate cam").size(11).color(pal.text_primary))
-                                .padding([4, 8])
-                                .style(move |_t, s| ghost_btn(pal, s))
-                                .on_press(UiMsg::RotateCallVideoOrientation),
-                        ]
-                        .spacing(4),
-                    )
-                } else {
-                    Element::from(
-                        button(text("Re-req video").size(11).color(pal.text_muted))
-                            .padding([4, 8])
-                            .style(move |_t, s| ghost_btn(pal, s))
-                            .on_press(UiMsg::ReRequestCallVideoUpgrade),
-                    )
-                },
-                button(text(if approval { "Approval ON" } else { "Approval" }).size(11).color(if approval { pal.on_accent } else { pal.text_primary }))
-                    .padding([4, 8])
-                    .style(move |_t, s| if approval { primary_btn(pal, s) } else { ghost_btn(pal, s) })
-                    .on_press(UiMsg::ToggleCallApprovalRequired),
-                button(text("+ Invite").size(11).color(pal.accent))
-                    .padding([4, 8])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::InviteActiveChatToCall),
-                button(text("Ring").size(11).color(pal.text_primary))
-                    .padding([4, 8])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::RingActiveChatInCall),
-                horizontal_space(),
-                button(emoji_sprites::render_emoji("👍", 16.0))
-                    .padding([3, 6])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::SendCallReaction("👍".to_string())),
-                button(emoji_sprites::render_emoji("😂", 16.0))
-                    .padding([3, 6])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::SendCallReaction("😂".to_string())),
-                button(emoji_sprites::render_emoji("❤️", 16.0))
-                    .padding([3, 6])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::SendCallReaction("❤️".to_string())),
-                button(emoji_sprites::render_emoji("👏", 16.0))
-                    .padding([3, 6])
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::SendCallReaction("👏".to_string())),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(6),
-        ]
-        .spacing(8);
-        if call.video_upgrade_pending {
-            hud_col = hud_col.push(
-                row![
-                    text("Peer requested video upgrade").size(12).color(pal.accent),
-                    horizontal_space(),
-                    button(text("Accept Video").size(11).color(pal.on_accent))
-                        .padding([5, 10])
-                        .style(move |_t, s| primary_btn(pal, s))
-                        .on_press(UiMsg::AcceptCallVideoUpgrade),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(8),
-            );
-        }
-        if let Some(cam_err) = call.camera_error.as_deref() {
-            hud_col = hud_col.push(
-                container(
-                    row![
-                        icons::icon(icons::VIDEO_OFF, 14.0, pal.danger),
-                        text(cam_err).size(11).color(pal.text_primary),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(8),
-                )
-                .width(Length::Fill)
-                .padding([7, 10])
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(pal.bg_card_inner)),
-                    border: Border {
-                        color: pal.danger,
-                        width: 1.0,
-                        radius: 8.0.into(),
+                ))
+                .child(menu_item(
+                    "ctx_msg_copy",
+                    "Copy text",
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(formatting::strip_mention_markers(&b_copy));
+                        }
+                        this.notice_banner = Some("Message copied.".into());
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ))
+                .child(menu_item(
+                    "ctx_msg_fwd",
+                    "Forward",
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.modal_target_msg = Some((m_fwd.clone(), b_fwd.clone()));
+                        this.inline_modal = InlineModal::Forward;
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ))
+                .child(menu_item(
+                    "ctx_msg_pin",
+                    "Pin message",
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.modal_target_msg = Some((m_pin.clone(), b_pin.clone()));
+                        this.inline_modal = InlineModal::PinDuration;
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ))
+                .child(menu_item(
+                    "ctx_msg_star",
+                    if starred {
+                        "Unstar message"
+                    } else {
+                        "Star message"
                     },
-                    ..Default::default()
-                }),
-            );
-        }
-        if remote_video_frame.is_some() || local_video_frame.is_some() {
-            let main_stage: Element<'a, UiMsg> = if let Some(vhandle) = remote_video_frame {
-                container(
-                    image(vhandle.clone())
-                        .content_fit(ContentFit::Contain)
-                        .width(Length::Fill)
-                        .height(Length::Fixed(300.0)),
-                )
-                .width(Length::Fill)
-                .height(Length::Fixed(300.0))
-                .clip(true)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(Color::from_rgb(0.04, 0.05, 0.06))),
-                    border: Border {
-                        color: if peer_speaking { pal.accent } else { pal.border_subtle },
-                        width: if peer_speaking { 2.0 } else { 1.0 },
-                        radius: 12.0.into(),
-                    },
-                    ..Default::default()
-                })
-                .into()
-            } else {
-                container(
-                    column![
-                        icons::icon(icons::VIDEO, 26.0, pal.text_muted),
-                        text(format!("Waiting for {}'s video...", call.peer_name))
-                            .size(12)
-                            .color(pal.text_muted),
-                    ]
-                    .align_x(Alignment::Center)
-                    .spacing(6),
-                )
-                .center_x(Length::Fill)
-                .center_y(Length::Fixed(210.0))
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(Color::from_rgb(0.04, 0.05, 0.06))),
-                    border: Border { color: pal.border_subtle, width: 1.0, radius: 10.0.into() },
-                    ..Default::default()
-                })
-                .into()
-            };
-
-            let stage_layered: Element<'a, UiMsg> = if let Some(lhandle) = local_video_frame {
-                let pip_self = container(
-                    stack![
-                        image(lhandle.clone())
-                            .content_fit(ContentFit::Cover)
-                            .width(Length::Fixed(132.0))
-                            .height(Length::Fixed(78.0)),
-                        container(
-                            text(format!("You ({})", call.video_source_mode.label()))
-                                .size(9)
-                                .color(Color::WHITE),
-                        )
-                        .padding([2, 5])
-                        .style(|_| container::Style {
-                            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.58))),
-                            border: Border { radius: 4.0.into(), ..Default::default() },
-                            ..Default::default()
-                        }),
-                    ]
-                    .width(Length::Fixed(132.0))
-                    .height(Length::Fixed(78.0)),
-                )
-                .clip(true)
-                .style(move |_| container::Style {
-                    border: Border {
-                        color: if local_speaking { pal.accent } else { Color::WHITE },
-                        width: if local_speaking { 2.0 } else { 1.0 },
-                        radius: 8.0.into(),
-                    },
-                    ..Default::default()
-                });
-                stack![
-                    main_stage,
-                    container(column![vertical_space(), row![horizontal_space(), pip_self]].padding(10))
-                        .width(Length::Fill)
-                        .height(Length::Fill),
-                ]
-                .width(Length::Fill)
-                .into()
-            } else {
-                main_stage
-            };
-            hud_col = hud_col.push(stage_layered);
-        }
-
-        if call.is_group && !call.participants.is_empty() {
-            let visible: Vec<&String> = call.participants.iter().take(9).collect();
-            let cols_per_row = if visible.len() <= 2 {
-                2
-            } else if visible.len() <= 4 {
-                2
-            } else {
-                3
-            };
-            let mut gallery_col = column![
-                row![
-                    text(format!("{} participants · E2EE", call.participants.len()))
-                        .size(10)
-                        .color(pal.text_muted),
-                    horizontal_space(),
-                    text(&call.codec_label).size(10).color(pal.accent),
-                ]
-                .align_y(Alignment::Center),
-            ]
-            .spacing(6);
-            for chunk in visible.chunks(cols_per_row) {
-                let mut grid = row![].spacing(6).align_y(Alignment::Center);
-                for p in chunk {
-                    let is_spk = call.active_speaker_jid.as_deref() == Some(p.as_str());
-                    let label = formatting::format_jid_human(p);
-                    let short: String = label.chars().take(14).collect();
-                    grid = grid.push(
-                        container(
-                            column![
-                                container(
-                                    text(
-                                        short
-                                            .chars()
-                                            .find(|c| c.is_alphanumeric())
-                                            .unwrap_or('#')
-                                            .to_ascii_uppercase()
-                                            .to_string()
-                                    )
-                                    .size(13)
-                                    .color(pal.on_accent),
-                                )
-                                .center_x(Length::Fixed(32.0))
-                                .center_y(Length::Fixed(32.0))
-                                .style(move |_| container::Style {
-                                    background: Some(Background::Color(if is_spk {
-                                        pal.accent
-                                    } else {
-                                        pal.bg_hover
-                                    })),
-                                    border: Border { radius: 16.0.into(), ..Default::default() },
-                                    ..Default::default()
-                                }),
-                                text(if is_spk {
-                                    format!("{short} · Speaking")
-                                } else {
-                                    short
-                                })
-                                .size(10)
-                                .color(if is_spk { pal.accent } else { pal.text_primary }),
-                            ]
-                            .align_x(Alignment::Center)
-                            .spacing(3),
-                        )
-                        .padding([8, 10])
-                        .width(Length::Fill)
-                        .style(move |_| container::Style {
-                            background: Some(Background::Color(pal.bg_card_inner)),
-                            border: Border {
-                                color: if is_spk { pal.accent } else { pal.border_subtle },
-                                width: if is_spk { 2.0 } else { 1.0 },
-                                radius: 10.0.into(),
-                            },
-                            ..Default::default()
-                        }),
-                    );
-                }
-                gallery_col = gallery_col.push(grid);
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        let next = !starred;
+                        let _ = this.store.set_message_starred(&m_star, next);
+                        if let Some(row) = this.messages.iter_mut().find(|r| r.id == m_star) {
+                            row.starred = next;
+                        }
+                        this.send_cmd(WaCommand::StarMessage {
+                            chat_jid: c_star.clone(),
+                            message_id: m_star.clone(),
+                            from_me: outgoing,
+                            starred: next,
+                        });
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ))
+                .child(menu_item(
+                    "ctx_msg_select",
+                    "Select messages",
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.toggle_message_selection(&m_sel, cx);
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ))
+                .child(menu_item(
+                    "ctx_msg_info",
+                    "Message info",
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.open_message_info(m_info.clone(), cx);
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ));
+            if outgoing {
+                box_el = box_el.child(menu_item(
+                    "ctx_msg_edit",
+                    "Edit message",
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.modal_target_msg = Some((m_ed.clone(), b_ed.clone()));
+                        this.modal_input_a
+                            .update(cx, |i, cx| i.set_value(b_ed.clone(), cx));
+                        this.inline_modal = InlineModal::EditMessage;
+                        this.context_menu = None;
+                        cx.notify();
+                    })),
+                ));
             }
-            hud_col = hud_col.push(gallery_col);
-        }
-
-        for w_user in &call.waiting_users {
-            let u1 = w_user.clone();
-            let u2 = w_user.clone();
-            hud_col = hud_col.push(
-                row![
-                    text(format!("Waiting: {}", formatting::format_jid_human(w_user)))
-                        .size(11)
-                        .color(pal.text_muted)
-                        .width(Length::Fill),
-                    button(text("Admit").size(11).color(pal.accent))
-                        .padding([3, 8])
-                        .style(move |_t, s| ghost_btn(pal, s))
-                        .on_press(UiMsg::AdmitCallWaitingUser(u1)),
-                    button(text("Deny").size(11).color(pal.danger))
-                        .padding([3, 8])
-                        .style(move |_t, s| ghost_btn(pal, s))
-                        .on_press(UiMsg::DenyCallWaitingUser(u2)),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(6),
-            );
-        }
-        let card = container(hud_col)
-            .width(Length::Fixed(540.0))
-            .padding([12, 16])
-            .style(move |_| popover_box(pal));
-        return Some(
-            container(column![row![horizontal_space(), card], vertical_space()].padding(18))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-        );
-    }
-    None
-}
-
-/// Multi-Account Switcher popover anchored to the left navigation rail.
-pub fn view_account_switcher_overlay<'a>(
-    pal: Palette,
-    registry: &'a AccountRegistry,
-    new_account_draft: &'a str,
-) -> Element<'a, UiMsg> {
-    let mut list = column![
-        text("WhatsApp Accounts").size(14).color(pal.text_primary),
-        text("Switch between Personal and Business sessions inside one app.")
-            .size(11)
-            .color(pal.text_muted),
-    ]
-    .spacing(6);
-
-    for acct in &registry.accounts {
-        let is_active = acct.id == registry.active_id;
-        let id_switch = acct.id.clone();
-        let id_remove = acct.id.clone();
-        let badge = if acct.is_business { "Business" } else { "Personal" };
-        let mut r = row![
-            container(text(if is_active { "●" } else { "○" }).size(12).color(if is_active {
-                pal.accent
-            } else {
-                pal.text_muted
-            }))
-            .width(Length::Fixed(18.0)),
-            column![
-                text(&acct.label).size(13).color(pal.text_primary),
-                text(if acct.phone_hint.is_empty() {
-                    badge.to_string()
-                } else {
-                    format!("{badge} · {}", acct.phone_hint)
-                })
-                .size(11)
-                .color(pal.text_muted),
-            ]
-            .spacing(1)
-            .width(Length::Fill),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(6);
-
-        if !is_active {
-            r = r.push(
-                button(text("Switch").size(11).color(pal.on_accent))
-                    .padding([4, 10])
-                    .style(move |_t, s| primary_btn(pal, s))
-                    .on_press(UiMsg::SwitchAccount(id_switch)),
-            );
-        } else {
-            r = r.push(text("Active").size(11).color(pal.accent));
-        }
-        if registry.accounts.len() > 1 {
-            r = r.push(
-                button(icons::icon(icons::TRASH, 13.0, pal.danger))
-                    .padding(4)
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::RemoveAccount(id_remove)),
-            );
-        }
-        list = list.push(
-            container(r)
-                .padding([7, 10])
-                .width(Length::Fill)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(if is_active {
-                        pal.accent_dim
-                    } else {
-                        pal.bg_card_inner
+            box_el = box_el.child(menu_item(
+                "ctx_msg_del_me",
+                "Delete for me",
+                true,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    let _ = this.store.delete_message_local(&m_del);
+                    this.messages.retain(|r| r.id != m_del);
+                    this.message_list_state.reset(this.messages.len());
+                    this.send_cmd(WaCommand::DeleteMessageForMe {
+                        chat_jid: c_del.clone(),
+                        message_id: m_del.clone(),
+                        from_me: outgoing,
+                        ts,
+                    });
+                    this.context_menu = None;
+                    cx.notify();
+                })),
+            ));
+            if outgoing {
+                box_el = box_el.child(menu_item(
+                    "ctx_msg_del_all",
+                    "Delete for everyone",
+                    true,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        let _ = this.store.mark_message_deleted(&m_rev);
+                        if let Some(r) = this.messages.iter_mut().find(|r| r.id == m_rev) {
+                            r.deleted = true;
+                        }
+                        this.send_cmd(WaCommand::RevokeMessage {
+                            chat_jid: c_rev.clone(),
+                            message_id: m_rev.clone(),
+                        });
+                        this.context_menu = None;
+                        cx.notify();
                     })),
-                    border: Border {
-                        color: if is_active { pal.accent } else { pal.border_subtle },
-                        width: 1.0,
-                        radius: 8.0.into(),
-                    },
-                    ..Default::default()
-                }),
-        );
-    }
+                ));
+            }
+            (pos, box_el)
+        }
+    };
 
-    list = list.push(divider(pal)).push(
-        row![
-            text_input("New account label (e.g. Store Support)", new_account_draft)
-                .on_input(UiMsg::NewAccountDraftChanged)
-                .on_submit(UiMsg::AddAccount)
-                .padding(7)
-                .size(12)
-                .style(move |_t, s| input_style(pal, s)),
-            button(text("+ Add").size(12).color(pal.on_accent))
-                .padding([7, 12])
-                .style(move |_t, s| primary_btn(pal, s))
-                .on_press(UiMsg::AddAccount),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(8),
+    let left_px = f32::from(pos.x).max(8.0);
+    let top_px = f32::from(pos.y).max(8.0);
+    let animated = canvas_fx::pop_in_overlay(
+        "ctx_menu_anim",
+        menu_box.into_any_element(),
+        app.settings.reduced_motion,
     );
 
-    let card = container(list)
-        .width(Length::Fixed(336.0))
-        .padding(14)
-        .style(move |_| popover_box(pal));
-
-    container(column![vertical_space(), row![card, horizontal_space()]].padding(iced::Padding {
-        top: 12.0,
-        right: 12.0,
-        bottom: 64.0,
-        left: 72.0,
-    }))
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+    div()
+        .id("ctx_scrim")
+        .occlude()
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.context_menu = None;
+                cx.notify();
+            }),
+        )
+        .child(
+            gpui::anchored()
+                .position(gpui::point(px(left_px), px(top_px)))
+                .snap_to_window()
+                .child(
+                    div()
+                        .occlude()
+                        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                        .child(animated),
+                ),
+        )
+        .into_any_element()
 }
 
-/// Full-screen WhatsApp-style Status Story Viewer with 60fps segmented progress bar, pause/play,
-/// prev/next navigation, quick emoji reactions, and reply input.
-#[allow(clippy::too_many_arguments)]
-pub fn view_status_story_overlay<'a>(
+// ============================================================================
+// 14. Privacy Blur Popover (`view_privacy_blur_popover`)
+// ============================================================================
+
+pub fn render_privacy_blur_popover(
+    app: &WaGpuiApp,
     pal: Palette,
-    items: &'a [StatusUpdateItem],
-    active_idx: usize,
-    progress: f32,
-    paused: bool,
-    reply_draft: &'a str,
-    media_handles: &'a std::collections::HashMap<std::path::PathBuf, image::Handle>,
-    story_video_frame: Option<&'a image::Handle>,
-) -> Element<'a, UiMsg> {
-    let Some(item) = items.get(active_idx) else {
-        return container(text("")).into();
-    };
-    let mut segs = row![].spacing(4).width(Length::Fill);
-    for i in 0..items.len() {
-        let fill_frac = if i < active_idx {
-            1.0
-        } else if i == active_idx {
-            progress.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let bar = container(
-            container(text(""))
-                .width(Length::FillPortion(((fill_frac * 100.0).round() as u16).max(1)))
-                .height(Length::Fixed(3.0))
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(if fill_frac > 0.0 {
-                        Color::WHITE
-                    } else {
-                        Color::TRANSPARENT
-                    })),
-                    border: Border { radius: 2.0.into(), ..Default::default() },
-                    ..Default::default()
-                }),
-        )
-        .width(Length::Fill)
-        .height(Length::Fixed(3.0))
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.28))),
-            border: Border { radius: 2.0.into(), ..Default::default() },
-            ..Default::default()
-        });
-        segs = segs.push(bar);
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let cfg = app.privacy_blur;
+    let mut strength_row = div().flex().items_center().gap(px(6.0));
+    for st in BlurStrength::ALL {
+        strength_row = strength_row.child(choice_chip(
+            SharedString::from(format!("pblur_st_{}", st.as_str())),
+            st.label(),
+            cfg.strength == st,
+            pal,
+            cx.listener(move |this, _, _, cx| {
+                this.privacy_blur.strength = st;
+                this.sync_blurs(cx);
+                let _ = this.store.save_privacy_blur(this.privacy_blur);
+                cx.notify();
+            }),
+        ));
     }
 
-    let top_bar = column![
-        segs,
-        row![
-            text(&item.sender_name).size(15).color(Color::WHITE),
-            text(formatting::format_chat_list_time(item.ts))
-                .size(12)
-                .color(Color::from_rgba(1.0, 1.0, 1.0, 0.7)),
-            horizontal_space(),
-            button(text(if paused { "Resume" } else { "Pause" }).size(12).color(Color::WHITE))
-                .padding([5, 10])
-                .style(move |_t, s| ghost_btn(pal, s))
-                .on_press(UiMsg::ToggleStoryPause),
-            button(icons::icon(icons::CLOSE, 18.0, Color::WHITE))
-                .padding(6)
-                .style(move |_t, s| ghost_btn(pal, s))
-                .on_press(UiMsg::CloseStoryViewer),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(10),
-    ]
-    .spacing(10)
-    .max_width(540.0);
-
-    let center_content: Element<'a, UiMsg> = if let Some(h) = story_video_frame.cloned().or_else(|| {
-        item.media
-            .as_ref()
-            .and_then(|a| a.preview_path())
-            .and_then(|p| media_handles.get(p))
-            .cloned()
-    })
-    {
-        column![
-            image(h)
-                .content_fit(ContentFit::Contain)
-                .width(Length::Fill)
-                .height(Length::Fill),
-            if !item.body.trim().is_empty() {
-                Element::from(text(&item.body).size(15).color(Color::WHITE))
-            } else {
-                Element::from(text(""))
-            },
-        ]
-        .align_x(Alignment::Center)
-        .spacing(10)
-        .into()
-    } else {
-        let story_bg = item
-            .background_argb
-            .map(|argb| {
-                let r = ((argb >> 16) & 0xff) as u8;
-                let g = ((argb >> 8) & 0xff) as u8;
-                let b = (argb & 0xff) as u8;
-                Color::from_rgb8(r, g, b)
-            })
-            .unwrap_or(pal.accent_dim);
-        container(
-            text(&item.body)
-                .size(26)
-                .shaping(text::Shaping::Advanced)
-                .color(Color::WHITE),
+    let card = div()
+        .id("privacy_blur_card")
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .w(px(320.0))
+        .p(px(14.0))
+        .rounded(px(14.0))
+        .bg(pal.bg_popover)
+        .border_1()
+        .border_color(pal.border_hairline)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            svg()
+                                .path(if cfg.enabled {
+                                    "icons/eye_off.svg"
+                                } else {
+                                    "icons/eye.svg"
+                                })
+                                .size(px(18.0))
+                                .text_color(pal.accent),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .text_size(px(14.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(pal.text_primary)
+                                        .child("Privacy Blur"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(pal.text_muted)
+                                        .child("Reveal on hover · Alt+X / Ctrl+Shift+B"),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(10.0))
+                        .bg(if cfg.enabled {
+                            pal.accent
+                        } else {
+                            pal.bg_chrome
+                        })
+                        .text_size(px(10.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(if cfg.enabled {
+                            pal.on_accent
+                        } else {
+                            pal.text_muted
+                        })
+                        .child(if cfg.enabled { "ACTIVE" } else { "OFF" }),
+                ),
         )
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .padding(32)
-        .max_width(520.0)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(story_bg)),
-            border: Border { radius: 16.0.into(), ..Default::default() },
-            ..Default::default()
-        })
-        .into()
-    };
-
-    let story_emojis = ["😍", "😂", "😮", "😢", "🙏", "👏", "🎉", "💯"];
-    emoji_sprites::warm_batch(story_emojis);
-    let quick_rx = row(story_emojis.into_iter().map(|e| {
-        let sender = item.sender_jid.clone();
-        let body = item.body.clone();
-        let emoji = e.to_string();
-        button(emoji_sprites::render_emoji(e, 24.0))
-            .padding([4, 7])
-            .style(move |_t, s| ghost_btn(pal, s))
-            .on_press(UiMsg::QuickReactStatus(sender, body, emoji))
-            .into()
-    }))
-    .spacing(6);
-
-    let reply_bar = container(
-        row![
-            text_input("Reply to status...", reply_draft)
-                .on_input(UiMsg::StatusReplyDraftChanged)
-                .on_submit(UiMsg::SendStatusReply)
-                .padding(9)
-                .style(move |_t, s| input_style(pal, s)),
-            button(text("Send").size(12).color(pal.on_accent))
-                .padding([9, 16])
-                .style(move |_t, s| primary_btn(pal, s))
-                .on_press(UiMsg::SendStatusReply),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(8),
-    )
-    .max_width(520.0);
-
-    container(
-        column![
-            container(top_bar).center_x(Length::Fill),
-            row![
-                button(icons::icon(icons::CHEVRON_LEFT, 26.0, Color::WHITE))
-                    .padding(14)
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::StepStory(-1)),
-                container(center_content)
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-                button(icons::icon(icons::CHEVRON_RIGHT, 26.0, Color::WHITE))
-                    .padding(14)
-                    .style(move |_t, s| ghost_btn(pal, s))
-                    .on_press(UiMsg::StepStory(1)),
-            ]
-            .align_y(Alignment::Center)
-            .height(Length::Fill),
-            container(column![quick_rx, reply_bar].align_x(Alignment::Center).spacing(10))
-                .center_x(Length::Fill),
-        ]
-        .spacing(14)
-        .padding(20),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(Color::from_rgba(0.04, 0.05, 0.06, 0.96))),
-        ..Default::default()
-    })
-    .into()
-}
-/// Standalone extension-style Privacy Blur control popover (kept separate from main Settings).
-pub fn view_privacy_blur_popover<'a>(
-    pal: Palette,
-    cfg: PrivacyBlurConfig,
-) -> Element<'a, UiMsg> {
-    let status_pill = container(
-        text(if cfg.enabled { "ACTIVE" } else { "OFF" })
-            .size(10)
-            .color(if cfg.enabled { pal.on_accent } else { pal.text_muted }),
-    )
-    .padding([3, 8])
-    .style(move |_| container::Style {
-        background: Some(Background::Color(if cfg.enabled {
-            pal.accent
-        } else {
-            pal.bg_chrome
-        })),
-        border: Border {
-            radius: 10.0.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-
-    let blur_toggle = |title: &'static str, desc: &'static str, active: bool, field: PrivacyBlurField| -> Element<'a, UiMsg> {
-        let knob_bg = if active { pal.accent } else { pal.bg_chrome };
-        let knob_border = if active { pal.accent } else { pal.border_subtle };
-        let track = container(
-            row![
-                if active { horizontal_space().into() } else { Element::from(text("")) },
-                container(text(""))
-                    .width(Length::Fixed(14.0))
-                    .height(Length::Fixed(14.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(if active { pal.on_accent } else { pal.text_muted })),
-                        border: Border { radius: 7.0.into(), ..Default::default() },
-                        ..Default::default()
-                    }),
-                if !active { horizontal_space().into() } else { Element::from(text("")) },
-            ]
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fixed(34.0))
-        .height(Length::Fixed(18.0))
-        .padding([2, 2])
-        .style(move |_| container::Style {
-            background: Some(Background::Color(knob_bg)),
-            border: Border {
-                color: knob_border,
-                width: 1.0,
-                radius: 9.0.into(),
-            },
-            ..Default::default()
-        });
-
-        button(
-            row![
-                column![
-                    text(title).size(13).color(pal.text_primary),
-                    text(desc).size(11).color(pal.text_muted),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-                track,
-            ]
-            .align_y(Alignment::Center)
-            .spacing(10),
-        )
-        .width(Length::Fill)
-        .padding([7, 8])
-        .style(move |_t, s| button::Style {
-            background: Some(Background::Color(if matches!(s, button::Status::Hovered) {
-                pal.bg_hover
-            } else {
-                Color::TRANSPARENT
-            })),
-            text_color: pal.text_primary,
-            border: Border { radius: 8.0.into(), ..Default::default() },
-            ..Default::default()
-        })
-        .on_press(UiMsg::TogglePrivacyBlurField(field))
-        .into()
-    };
-
-    let strength_row = row(BlurStrength::ALL.into_iter().map(|st| {
-        let selected = cfg.strength == st;
-        button(
-            text(st.label())
-                .size(11)
-                .color(if selected { pal.on_accent } else { pal.text_primary }),
-        )
-        .padding([5, 11])
-        .style(move |_t, s| button::Style {
-            background: Some(Background::Color(if selected {
-                pal.accent
-            } else if matches!(s, button::Status::Hovered) {
-                pal.bg_hover
-            } else {
-                pal.bg_chrome
-            })),
-            text_color: if selected { pal.on_accent } else { pal.text_primary },
-            border: Border {
-                color: if selected { pal.accent } else { pal.border_subtle },
-                width: 1.0,
-                radius: 10.0.into(),
-            },
-            ..Default::default()
-        })
-        .on_press(UiMsg::SetPrivacyBlurStrength(st))
-        .into()
-    }))
-    .spacing(6);
-
-    let body = column![
-        row![
-            icons::icon(if cfg.enabled { icons::EYE_OFF } else { icons::EYE }, 18.0, pal.accent),
-            column![
-                text("Privacy Blur").size(15).color(pal.text_primary),
-                text("Hover any block to reveal · Ctrl+Shift+B")
-                    .size(10)
-                    .color(pal.text_muted),
-            ]
-            .spacing(1)
-            .width(Length::Fill),
-            status_pill,
-        ]
-        .align_y(Alignment::Center)
-        .spacing(10),
-        divider(pal),
-        blur_toggle(
+        .child(div().h(px(1.0)).w_full().bg(pal.border_hairline))
+        .child(toggle_switch_row(
+            "pblur_master",
             "Enable Privacy Blur",
-            "Master switch for hover-to-reveal masking",
+            "Master switch for masking",
             cfg.enabled,
-            PrivacyBlurField::Master,
-        ),
-        divider(pal),
-        blur_toggle(
+            pal,
+            cx.listener(|this, _, _, cx| this.toggle_privacy_blur(PrivacyBlurField::Master, cx)),
+        ))
+        .child(div().h(px(1.0)).w_full().bg(pal.border_hairline))
+        .child(toggle_switch_row(
+            "pblur_msgs",
             "All messages in chat",
-            "Hover a bubble to unblur only that bubble",
+            "Gaussian blur all message bubbles in chat",
             cfg.blur_messages,
-            PrivacyBlurField::Messages,
-        ),
-        blur_toggle(
-            "Recent message previews",
-            "Mask last-message snippets in chat list",
+            pal,
+            cx.listener(|this, _, _, cx| this.toggle_privacy_blur(PrivacyBlurField::Messages, cx)),
+        ))
+        .child(toggle_switch_row(
+            "pblur_prev",
+            "Last message preview",
+            "Blur recent message previews in chat list",
             cfg.blur_previews,
-            PrivacyBlurField::Previews,
-        ),
-        blur_toggle(
-            "Names & profile avatars",
-            "Mask contact names & photos until hovered",
+            pal,
+            cx.listener(|this, _, _, cx| this.toggle_privacy_blur(PrivacyBlurField::Previews, cx)),
+        ))
+        .child(toggle_switch_row(
+            "pblur_contacts",
+            "Group / Contact names",
+            "Blur chat titles, headers & sender names",
             cfg.blur_contacts,
-            PrivacyBlurField::Contacts,
-        ),
-        blur_toggle(
-            "Media, stickers & GIFs",
-            "Mask inline photos & videos until hovered",
+            pal,
+            cx.listener(|this, _, _, cx| this.toggle_privacy_blur(PrivacyBlurField::Contacts, cx)),
+        ))
+        .child(toggle_switch_row(
+            "pblur_avatars",
+            "Profile pictures",
+            "Gaussian blur contact & group avatars",
+            cfg.blur_profile_pics,
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.toggle_privacy_blur(PrivacyBlurField::ProfilePics, cx)
+            }),
+        ))
+        .child(toggle_switch_row(
+            "pblur_media",
+            "Media preview",
+            "Gaussian blur inline photos, videos & stickers",
             cfg.blur_media,
-            PrivacyBlurField::Media,
-        ),
-        blur_toggle(
-            "Message text input",
-            "Mask draft composer until cursor enters",
+            pal,
+            cx.listener(|this, _, _, cx| this.toggle_privacy_blur(PrivacyBlurField::Media, cx)),
+        ))
+        .child(toggle_switch_row(
+            "pblur_gallery",
+            "Media gallery",
+            "Blur thumbnails in Media, Links & Docs drawer",
+            cfg.blur_media_gallery,
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.toggle_privacy_blur(PrivacyBlurField::MediaGallery, cx)
+            }),
+        ))
+        .child(toggle_switch_row(
+            "pblur_composer",
+            "Text input",
+            "Blur draft message composer input",
             cfg.blur_composer,
-            PrivacyBlurField::Composer,
-        ),
-        divider(pal),
-        row![
-            text("Veil strength").size(12).color(pal.text_muted),
-            horizontal_space(),
-            strength_row,
-        ]
-        .align_y(Alignment::Center)
-        .padding([2, 6]),
-        row![
-            button(text("Blur all").size(11).color(pal.on_accent))
-                .width(Length::Fill)
-                .padding([7, 10])
-                .style(move |_t, _s| button::Style {
-                    background: Some(Background::Color(pal.accent)),
-                    text_color: pal.on_accent,
-                    border: Border { radius: 8.0.into(), ..Default::default() },
-                    ..Default::default()
-                })
-                .on_press(UiMsg::SetPrivacyBlurAll(true)),
-            button(text("Disable all").size(11).color(pal.text_primary))
-                .width(Length::Fill)
-                .padding([7, 10])
-                .style(move |_t, s| button::Style {
-                    background: Some(Background::Color(if matches!(s, button::Status::Hovered) {
-                        pal.bg_hover
-                    } else {
-                        pal.bg_chrome
-                    })),
-                    text_color: pal.text_primary,
-                    border: Border { color: pal.border_subtle, width: 1.0, radius: 8.0.into() },
-                    ..Default::default()
-                })
-                .on_press(UiMsg::SetPrivacyBlurAll(false)),
-        ]
-        .spacing(8),
-    ]
-    .spacing(6)
-    .padding(14);
+            pal,
+            cx.listener(|this, _, _, cx| this.toggle_privacy_blur(PrivacyBlurField::Composer, cx)),
+        ))
+        .child(toggle_switch_row(
+            "pblur_hover",
+            "Reveal on hover",
+            "Unblur individual messages & rows on mouseover",
+            cfg.unblur_on_hover,
+            pal,
+            cx.listener(|this, _, _, cx| {
+                this.toggle_privacy_blur(PrivacyBlurField::UnblurOnHover, cx)
+            }),
+        ))
+        .child(div().h(px(1.0)).w_full().bg(pal.border_hairline))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(pal.text_muted)
+                        .child("Blur intensity"),
+                )
+                .child(strength_row),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(8.0))
+                .pt(px(2.0))
+                .child(div().flex_1().child(primary_btn(
+                    "pblur_all_on",
+                    "Blur all",
+                    pal,
+                    cx.listener(|this, _, _, cx| this.set_privacy_blur_all(true, cx)),
+                )))
+                .child(div().flex_1().child(subtle_btn(
+                    "pblur_all_off",
+                    "Disable all",
+                    pal,
+                    cx.listener(|this, _, _, cx| this.set_privacy_blur_all(false, cx)),
+                ))),
+        );
 
-    let card = container(body)
-        .width(Length::Fixed(312.0))
-        .style(move |_| popover_box(pal));
+    div()
+        .id("privacy_blur_scrim")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.show_privacy_blur_popover = false;
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(72.0))
+                .bottom(px(68.0))
+                .child(canvas_fx::pop_in_overlay(
+                    "privacy_blur_pop_anim",
+                    card.into_any_element(),
+                    app.settings.reduced_motion,
+                )),
+        )
+        .into_any_element()
+}
 
-    container(
-        column![
-            vertical_space(),
-            row![horizontal_space().width(Length::Fixed(72.0)), card],
-        ]
-        .padding(iced::Padding {
-            top: 12.0,
-            right: 12.0,
-            bottom: 68.0,
-            left: 0.0,
-        }),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+// ============================================================================
+// 15. Account Switcher Overlay (`view_account_switcher_overlay`)
+// ============================================================================
+
+pub fn render_account_switcher_overlay(
+    app: &WaGpuiApp,
+    pal: Palette,
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let total = app.account_registry.accounts.len();
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(14.5))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(pal.text_primary)
+                .child("WhatsApp Accounts"),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(pal.text_muted)
+                .child("Switch between Personal and Business sessions inside one app."),
+        );
+
+    for acct in &app.account_registry.accounts {
+        let is_active = acct.id == app.account_registry.active_id;
+        let id_switch = acct.id.clone();
+        let id_remove = acct.id.clone();
+        let badge = if acct.is_business {
+            "Business"
+        } else {
+            "Personal"
+        };
+        let sub = if acct.phone_hint.is_empty() {
+            badge.to_string()
+        } else {
+            format!("{badge} · {}", acct.phone_hint)
+        };
+        list = list.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(if is_active {
+                    pal.accent_dim
+                } else {
+                    pal.bg_card_inner
+                })
+                .border_1()
+                .border_color(if is_active {
+                    pal.accent
+                } else {
+                    pal.border_hairline
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_1()
+                        .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(if is_active {
+                            pal.accent
+                        } else {
+                            pal.text_muted
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(pal.text_primary)
+                                        .child(acct.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(pal.text_muted)
+                                        .child(sub),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(if is_active {
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(pal.accent)
+                                .child("Active")
+                                .into_any_element()
+                        } else {
+                            primary_btn(
+                                SharedString::from(format!("acc_pop_sw_{}", acct.id)),
+                                "Switch",
+                                pal,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.switch_account(&id_switch, window, cx);
+                                    this.show_account_switcher = false;
+                                    cx.notify();
+                                }),
+                            )
+                        })
+                        .when(total > 1, |d| {
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!("acc_pop_rm_{}", acct.id)))
+                                    .p(px(5.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(pal.bg_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.account_registry
+                                            .remove_account(&this.root_data_dir, &id_remove);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path("icons/delete.svg")
+                                            .size(px(14.0))
+                                            .text_color(pal.danger),
+                                    ),
+                            )
+                        }),
+                ),
+        );
+    }
+
+    list = list
+        .child(
+            div()
+                .h(px(1.0))
+                .w_full()
+                .my(px(4.0))
+                .bg(pal.border_hairline),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(input_wrap(app.new_account_input.clone(), pal))
+                .child(primary_btn(
+                    "acc_pop_add",
+                    "+ Add",
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        let lbl = this.new_account_input.read(cx).value().trim().to_string();
+                        let n = this.account_registry.accounts.len() + 1;
+                        let name = if lbl.is_empty() {
+                            format!("Account {n}")
+                        } else {
+                            lbl
+                        };
+                        this.account_registry.add_account(&this.root_data_dir, name);
+                        this.new_account_input.update(cx, |i, cx| i.clear(cx));
+                        cx.notify();
+                    }),
+                )),
+        );
+
+    let card = div()
+        .id("account_switcher_card")
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .w(px(344.0))
+        .p(px(14.0))
+        .rounded(px(14.0))
+        .bg(pal.bg_popover)
+        .border_1()
+        .border_color(pal.border_hairline)
+        .shadow_lg()
+        .child(list);
+
+    div()
+        .id("account_switcher_scrim")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.show_account_switcher = false;
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(72.0))
+                .bottom(px(20.0))
+                .child(canvas_fx::pop_in_overlay(
+                    "account_switcher_anim",
+                    card.into_any_element(),
+                    app.settings.reduced_motion,
+                )),
+        )
+        .into_any_element()
+}
+
+// ============================================================================
+// 16. QR / Phone Pair Code / Passkey Auth Screen
+// ============================================================================
+
+pub fn render_auth_screen(
+    app: &WaGpuiApp,
+    pal: Palette,
+    cx: &mut Context<WaGpuiApp>,
+) -> AnyElement {
+    let status_msg = match &app.link_status {
+        LinkStatus::Connecting => "Connecting to WhatsApp multi-device servers…".to_string(),
+        LinkStatus::WaitingForQr(sec) => {
+            format!("Scan QR code with WhatsApp on your phone ({sec}s)")
+        }
+        LinkStatus::LoggedOut => {
+            "Session logged out. Scan a fresh QR code to reconnect.".to_string()
+        }
+        LinkStatus::Error(e) => format!("Connection error: {e}"),
+        LinkStatus::Connected => "Connected".to_string(),
+    };
+
+    let card = div()
+        .w(px(520.0))
+        .p(px(28.0))
+        .rounded(px(20.0))
+        .bg(pal.bg_list)
+        .border_1()
+        .border_color(pal.border_hairline)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(16.0))
+        .child(
+            div()
+                .text_size(px(24.0))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(pal.text_primary)
+                .child("RustWisp · Native GPUI"),
+        )
+        .child(
+            div()
+                .text_size(px(13.5))
+                .text_color(pal.text_muted)
+                .child(status_msg),
+        )
+        .when_some(app.qr_image.as_ref(), |d, qr| {
+            d.child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(14.0))
+                    .bg(rgb(0xFFFFFF))
+                    .child(img(qr.clone()).w(px(240.0)).h(px(240.0))),
+            )
+        })
+        .when_some(app.pair_code.as_ref(), |d, code| {
+            d.child(
+                div()
+                    .px(px(20.0))
+                    .py(px(10.0))
+                    .rounded(px(12.0))
+                    .bg(pal.accent_dim)
+                    .text_size(px(22.0))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(pal.accent)
+                    .child(code.clone()),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(input_wrap(app.phone_pair_input.clone(), pal))
+                .child(primary_btn(
+                    "btn_phone_pair",
+                    "Link with Phone",
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        let ph = this.phone_pair_input.read(cx).value().trim().to_string();
+                        if !ph.is_empty() {
+                            this.send_cmd(WaCommand::StartPhonePairing { phone_number: ph });
+                        }
+                    }),
+                )),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(pal.text_muted)
+                .child("End-to-end encrypted · Zero WebView · Zero telemetry"),
+        );
+
+    #[cfg(feature = "passkey")]
+    {
+        card = card.child(subtle_btn(
+            "auth_passkey",
+            "Confirm Passkey",
+            pal,
+            cx.listener(|this, _, _, _| {
+                this.send_cmd(WaCommand::ConfirmPasskey);
+            }),
+        ));
+    }
+
+    div()
+        .size_full()
+        .bg(pal.bg_app)
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .child(card)
+        .into_any_element()
 }
